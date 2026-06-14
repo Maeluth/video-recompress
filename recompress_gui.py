@@ -1,0 +1,2201 @@
+"""Video Toolkit — GUI: темы, сравнение, замена аудио."""
+
+import sys
+import os
+import threading
+import time
+import winreg
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from tkinterdnd2 import DND_FILES, TkinterDnD
+import tkinter as tk
+from tkinter import ttk, filedialog, messagebox
+import sv_ttk
+
+from videotools.ffmpeg import (
+    find_ffmpeg, ensure_ffmpeg, detect_gpu_encoder, ENCODER_META,
+    run_ffmpeg,
+)
+from videotools.video import get_info, format_duration, format_size, estimate_size
+from videotools.compress import compress, PRESET_CONFIG, PRESET_LABELS
+from videotools.trim import trim
+from videotools.concat import concat
+from videotools.filters import apply_filters
+from videotools.convert import change_fps, extract_audio, replace_audio as replace_audio_fn
+from videotools.watermark import add_text, add_watermark, add_gif_overlay
+from videotools.audio import process_audio
+from videotools.stabilize import stabilize
+from videotools.geometry import reverse, rotate, flip, resize
+from videotools.presets import load_presets, save_preset, delete_preset, list_presets
+from videotools.context_menu import is_registered, register, unregister
+from videotools.subtitles import burn_subtitles
+from videotools.gif import video_to_gif, image_to_video, extract_frames
+from videotools.chroma import chromakey, chromakey_replace
+from videotools.speed import speed as speed_fn
+from videotools.enhance import enhance
+from videotools.recipes import list_recipes, save_recipe, delete_recipe, run_recipe
+from videotools.updater import check_update, CURRENT_VERSION
+from videotools.reports import generate_report
+
+WINDOW_TITLE = "Video Toolkit |\\T/| TieflingMori"
+WINDOW_SIZE = "780x700"
+
+
+class App:
+    def __init__(self, root):
+        self.root = root
+        self.root.title(WINDOW_TITLE)
+        self.root.geometry(WINDOW_SIZE)
+        self.root.resizable(True, True)
+        self.root.minsize(780, 600)
+        self.cancel_flag = False
+        self.ffmpeg_ok = False
+        self.dev_mode = False
+        self._dev_warned = False
+        self._op_start_time = 0
+
+        self._load_theme()
+        self._build_ui()
+        self._apply_theme()
+        self.root.after(300, self._startup)
+
+        # Контекстное меню: загружаем файл из аргументов командной строки
+        for arg in sys.argv[1:]:
+            if os.path.isfile(arg):
+                self.root.after(600, lambda f=arg: self._open_file_from_context(f))
+                break
+
+    # ==================================================================
+    # Theme
+    # ==================================================================
+
+    def _load_theme(self):
+        """Читает сохранённую тему или определяет системную."""
+        try:
+            key = winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                                 r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize")
+            apps_light, _ = winreg.QueryValueEx(key, "AppsUseLightTheme")
+            winreg.CloseKey(key)
+            self._system_dark = (apps_light == 0)
+        except Exception:
+            self._system_dark = False
+        self.theme_var = tk.StringVar(value="system")
+
+    def _apply_theme(self):
+        mode = self.theme_var.get()
+        if mode == "dark":
+            sv_ttk.set_theme("dark")
+        elif mode == "light":
+            sv_ttk.set_theme("light")
+        else:  # system
+            sv_ttk.set_theme("dark" if self._system_dark else "light")
+        self._update_theme_buttons()
+
+    def _set_theme(self, mode):
+        self.theme_var.set(mode)
+        self._apply_theme()
+        # Update custom widget colors (Text widget, etc.)
+        self._update_custom_colors()
+
+    def _update_theme_buttons(self):
+        current = self.theme_var.get()
+        for btn, val in [(self.thm_light, "light"), (self.thm_dark, "dark"), (self.thm_system, "system")]:
+            if val == current:
+                btn.state(["pressed"])
+            else:
+                btn.state(["!pressed"])
+
+    def _update_custom_colors(self):
+        """Обновляет цвета для не-ttk виджетов."""
+        try:
+            bg = ttk.Style().lookup("TFrame", "background") or "#f0f0f0"
+            fg = "white" if bg and sum(int(bg[i:i+2], 16) for i in (1, 3, 5)) < 380 else "black"
+        except Exception:
+            bg, fg = "#f0f0f0", "black"
+        for attr in ["cp_cmd", "cc_text", "bt_list", "cm_log", "q_list"]:
+            if hasattr(self, attr):
+                w = getattr(self, attr)
+                try:
+                    w.configure(bg=bg, fg=fg, insertbackground=fg)
+                except Exception:
+                    pass
+
+    def _toggle_context_menu(self):
+        if is_registered():
+            unregister()
+            self.status_var.set("Контекстное меню удалено")
+        else:
+            # Сначала удаляем старую запись (если .exe был перемещён)
+            unregister()
+            if register():
+                # Перезапускаем Проводник для применения
+                import subprocess
+                try:
+                    subprocess.run(["taskkill", "/f", "/im", "explorer.exe"],
+                                   capture_output=True, timeout=5)
+                except Exception:
+                    pass
+                subprocess.Popen(["explorer.exe"])
+                self.status_var.set(
+                    "Контекстное меню добавлено. ПКМ по файлу → Сжать через Video Toolkit"
+                )
+                messagebox.showinfo(
+                    "Контекстное меню",
+                    "Пункт «Сжать через Video Toolkit» добавлен в меню ПКМ.\n\n"
+                    "Windows 11: ПКМ → «Показать больше опций» → Сжать...\n"
+                    "Или ПКМ с зажатым Shift.\n\n"
+                    f"Программа: {os.path.abspath(sys.executable)}",
+                )
+            else:
+                self._error(
+                    "Не удалось изменить реестр.\n"
+                    "Запустите приложение от имени администратора."
+                )
+
+    def _cm_update_label(self):
+        pass
+
+    def _show_about(self):
+        update_info = ""
+        if hasattr(self, "_update_url") and self._update_url:
+            update_info = f"\nДоступно обновление: {self._update_url}"
+        messagebox.showinfo(
+            "О программе",
+            f"Video Toolkit\n\n"
+            f"Качественная обработка видео без потери качества.\n"
+            f"{format_size(0)}Сжатие, фильтры, аудио, стабилизация и многое другое.\n\n"
+            f"Автор: TieflingMori |\\T/|\n\n"
+            f"Версия: {CURRENT_VERSION}{update_info}\n\n"
+            f"Собрано на Python + ffmpeg + sv_ttk",
+        )
+
+    # ==================================================================
+    # Startup
+    # ==================================================================
+
+    def _startup(self):
+        ffmpeg = find_ffmpeg()
+        if ffmpeg:
+            self.ffmpeg_ok = True
+            gpu = detect_gpu_encoder()
+            self.gpu_label.config(text="GPU")
+            self.gpu_detail.config(text=gpu)
+            self.status_var.set(f"ffmpeg найден. GPU: {gpu}. Готов.")
+        else:
+            self.gpu_label.config(text="CPU", foreground="#cc6600")
+            self.gpu_detail.config(text="(только)", foreground="#cc6600")
+            self.status_var.set("ffmpeg НЕ найден. Без GPU будет ОЧЕНЬ медленно.")
+            self._ask_install_ffmpeg()
+
+        # Проверка обновлений (фоном)
+        check_update(callback=self._on_update_available)
+
+    def _ask_install_ffmpeg(self):
+        answer = messagebox.askyesno(
+            "ffmpeg не найден",
+            "ffmpeg не найден.\n\nСкачать и установить автоматически? (~104 МБ)\n\n"
+            "Без ffmpeg программа не работает.\n"
+            "Без GPU даже короткое видео будет кодироваться минутами.",
+        )
+        if answer:
+            self._install_ffmpeg()
+
+    def _install_ffmpeg(self):
+        self.status_var.set("Скачивание ffmpeg...")
+        def target():
+            try:
+                exe_dir = os.path.dirname(sys.executable)
+                def prog(pct, msg):
+                    self.root.after(0, lambda: self.progress.configure(value=pct))
+                    self.root.after(0, lambda: self.status_var.set(msg))
+                path = ensure_ffmpeg(progress_callback=prog, cancel_check=lambda: self.cancel_flag)
+                if path:
+                    self.root.after(0, self._on_installed)
+                else:
+                    self.root.after(0, lambda: self.status_var.set("Установка отменена"))
+            except Exception as e:
+                self._error(f"Ошибка установки ffmpeg:\n{e}")
+        threading.Thread(target=target, daemon=True).start()
+
+    def _on_installed(self):
+        self.ffmpeg_ok = True
+        self.progress["value"] = 100
+        gpu = detect_gpu_encoder()
+        self.gpu_label.config(text="GPU", foreground="#1a7a1a")
+        self.gpu_detail.config(text=gpu, foreground="#888")
+        self.status_var.set(f"ffmpeg установлен. GPU: {gpu}. Готов.")
+
+    def _on_update_available(self, version, url):
+        self._update_url = url
+        self.root.after(0, lambda: self.status_var.set(
+            f"Доступна версия v{version}! ? → О программе"))
+
+    def _open_file_from_context(self, path):
+        """Загружает файл из контекстного меню Windows."""
+        self._switch_tab(0)  # Сжатие
+        self.cp_file.set(path)
+        self._show_video_info(self.cp_file, self.cp_info)
+        self._show_estimate(path, self.cp_preset.get(), self.cp_est)
+        self.status_var.set(f"Загружено: {os.path.basename(path)}")
+
+    def _switch_tab(self, index):
+        """Переключает на указанную вкладку ноутбука."""
+        self.notebook.select(index)
+
+    # --- Рецепты ---
+
+    def _recipe_save(self):
+        name = tk.simpledialog.askstring("Рецепт", "Название рецепта:")
+        if not name: return
+        # Сохраняем текущие настройки сжатия как рецепт
+        steps = [{"op": "compress", "preset": self.cp_preset.get()}]
+        save_recipe(name, steps, "Рецепт сжатия")
+        self.status_var.set(f"Рецепт '{name}' сохранён")
+
+    def _recipe_load(self):
+        names = list_recipes()
+        if not names:
+            messagebox.showinfo("Рецепты", "Нет сохранённых рецептов")
+            return
+        # Создаём простое окно выбора
+        dlg = tk.Toplevel(self.root)
+        dlg.title("Загрузить рецепт")
+        dlg.geometry("400x300")
+        dlg.transient(self.root); dlg.grab_set()
+        ttk.Label(dlg, text="Выберите рецепт:", font=("Segoe UI", 10)).pack(padx=12, pady=(12, 6))
+        lb = tk.Listbox(dlg, font=("Segoe UI", 10))
+        for n in names: lb.insert("end", n)
+        lb.pack(fill="both", expand=True, padx=12, pady=6)
+
+        def _apply():
+            sel = lb.curselection()
+            if not sel: return
+            name = lb.get(sel[0])
+            dlg.destroy()
+            # Загружаем рецепт как пресет разработчика
+            recipe = __import__('videotools.recipes', fromlist=['load_recipe']).load_recipe(name)
+            if recipe and recipe.get("steps"):
+                step = recipe["steps"][0]
+                if step.get("op") == "compress":
+                    self._switch_tab(0)
+                    self.cp_preset.set(step.get("preset", "balanced"))
+                    self.status_var.set(f"Рецепт '{name}' загружен")
+
+        ttk.Button(dlg, text="Применить", command=_apply).pack(side="left", padx=12, pady=12)
+        ttk.Button(dlg, text="Отмена", command=dlg.destroy).pack(side="left", padx=6, pady=12)
+        dlg.wait_window()
+
+    def _recipe_manage(self):
+        names = list_recipes()
+        if not names:
+            messagebox.showinfo("Рецепты", "Нет сохранённых рецептов")
+            return
+        dlg = tk.Toplevel(self.root)
+        dlg.title("Управление рецептами")
+        dlg.geometry("400x300")
+        dlg.transient(self.root); dlg.grab_set()
+        ttk.Label(dlg, text="Двойной клик — удалить.", font=("Segoe UI", 9)).pack(padx=12, pady=(12, 6))
+        lb = tk.Listbox(dlg, font=("Segoe UI", 10))
+        for n in names: lb.insert("end", n)
+        lb.pack(fill="both", expand=True, padx=12, pady=6)
+
+        def _del(event):
+            sel = lb.curselection()
+            if sel:
+                name = lb.get(sel[0])
+                if messagebox.askyesno("Удалить", f"Удалить рецепт '{name}'?"):
+                    delete_recipe(name)
+                    lb.delete(sel[0])
+        lb.bind("<Double-1>", _del)
+        ttk.Button(dlg, text="Закрыть", command=dlg.destroy).pack(pady=12)
+        dlg.wait_window()
+
+    # ==================================================================
+    # UI
+    # ==================================================================
+
+    def _build_ui(self):
+        self._build_header()
+
+        # Меню-бар (вместо 16 вкладок)
+        menubar = tk.Menu(self.root)
+        self.root.config(menu=menubar)
+
+        video_menu = tk.Menu(menubar, tearoff=0)
+        video_menu.add_command(label="Сжатие", command=lambda: self._switch_tab(0))
+        video_menu.add_command(label="Обрезка", command=lambda: self._switch_tab(1))
+        video_menu.add_command(label="Склейка", command=lambda: self._switch_tab(2))
+        video_menu.add_command(label="Фильтры (шум/чёткость)", command=lambda: self._switch_tab(3))
+        video_menu.add_command(label="Конвертация", command=lambda: self._switch_tab(4))
+        video_menu.add_command(label="Водяной знак", command=lambda: self._switch_tab(5))
+        menubar.add_cascade(label="Видео", menu=video_menu)
+
+        batch_menu = tk.Menu(menubar, tearoff=0)
+        batch_menu.add_command(label="Пакетная обработка", command=lambda: self._switch_tab(6))
+        batch_menu.add_command(label="Очередь задач", command=lambda: self._switch_tab(11))
+        menubar.add_cascade(label="Инструменты", menu=batch_menu)
+
+        audio_menu = tk.Menu(menubar, tearoff=0)
+        audio_menu.add_command(label="Обработка аудио", command=lambda: self._switch_tab(8))
+        menubar.add_cascade(label="Аудио", menu=audio_menu)
+
+        fx_menu = tk.Menu(menubar, tearoff=0)
+        fx_menu.add_command(label="Стабилизация", command=lambda: self._switch_tab(9))
+        fx_menu.add_command(label="Геометрия", command=lambda: self._switch_tab(10))
+        fx_menu.add_command(label="Хромакей", command=lambda: self._switch_tab(14))
+        fx_menu.add_command(label="Улучшение (3-этап)", command=lambda: self._switch_tab(15))
+        menubar.add_cascade(label="Эффекты", menu=fx_menu)
+
+        export_menu = tk.Menu(menubar, tearoff=0)
+        export_menu.add_command(label="GIF & Кадры", command=lambda: self._switch_tab(13))
+        export_menu.add_command(label="Субтитры", command=lambda: self._switch_tab(12))
+        export_menu.add_command(label="Сравнение", command=lambda: self._switch_tab(7))
+        menubar.add_cascade(label="Экспорт", menu=export_menu)
+
+        # Рецепты
+        recipe_menu = tk.Menu(menubar, tearoff=0)
+        recipe_menu.add_command(label="Сохранить рецепт...", command=self._recipe_save)
+        recipe_menu.add_command(label="Загрузить рецепт...", command=self._recipe_load)
+        recipe_menu.add_separator()
+        recipe_menu.add_command(label="Управление рецептами", command=self._recipe_manage)
+        menubar.add_cascade(label="Рецепты", menu=recipe_menu)
+
+        # Вид (тема)
+        view_menu = tk.Menu(menubar, tearoff=0)
+        view_menu.add_command(label="Светлая", command=lambda: self._set_theme("light"))
+        view_menu.add_command(label="Тёмная", command=lambda: self._set_theme("dark"))
+        view_menu.add_command(label="Как в системе", command=lambda: self._set_theme("system"))
+        menubar.add_cascade(label="Вид", menu=view_menu)
+
+        # Справка
+        help_menu = tk.Menu(menubar, tearoff=0)
+        help_menu.add_command(label="О программе", command=self._show_about)
+        menubar.add_cascade(label="?", menu=help_menu)
+
+        # Ноутбук (вкладки скрыты — переключение через меню)
+        style = ttk.Style()
+        style.layout("Hidden.TNotebook.Tab", [])
+        self.notebook = ttk.Notebook(self.root, style="Hidden.TNotebook")
+        self.notebook.pack(fill="both", expand=True, padx=8, pady=(4, 0))
+        self._tab_compress()
+        self._tab_trim()
+        self._tab_concat()
+        self._tab_filters()
+        self._tab_convert()
+        self._tab_watermark()
+        self._tab_batch()
+        self._tab_compare()
+        self._tab_audio()
+        self._tab_stabilize()
+        self._tab_geometry()
+        self._tab_queue()
+        self._tab_subtitles()
+        self._tab_gif()
+        self._tab_chroma()
+        self._tab_enhance()
+
+        bottom = ttk.Frame(self.root, padding=(12, 4))
+        bottom.pack(fill="x", side="bottom")
+        self.progress = ttk.Progressbar(bottom, mode="determinate")
+        self.progress.pack(fill="x", pady=(2, 2))
+        sf = ttk.Frame(bottom); sf.pack(fill="x")
+        self.status_var = tk.StringVar(value="Проверка ffmpeg...")
+        ttk.Label(sf, textvariable=self.status_var, font=("Segoe UI", 9)).pack(side="left")
+        self.eta_var = tk.StringVar(value="")
+        ttk.Label(sf, textvariable=self.eta_var, font=("Segoe UI", 9)).pack(side="left", padx=(12, 0))
+        self.result_var = tk.StringVar(value="")
+        ttk.Label(sf, textvariable=self.result_var, font=("Segoe UI", 9),
+                  foreground="#1a7a1a").pack(side="right")
+
+    def _build_header(self):
+        header = ttk.Frame(self.root, padding=(12, 8, 12, 2))
+        header.pack(fill="x")
+
+        # Левая: железо
+        hw = ttk.Frame(header); hw.pack(side="left")
+        ttk.Label(hw, text="Ускорение:", font=("Segoe UI", 9, "bold")).pack(side="left")
+        self.gpu_label = ttk.Label(hw, text="...", font=("Segoe UI", 9, "bold"), foreground="#1a7a1a")
+        self.gpu_label.pack(side="left", padx=(4, 0))
+        self.gpu_detail = ttk.Label(hw, text="", font=("Segoe UI", 9), foreground="#888")
+        self.gpu_detail.pack(side="left", padx=(4, 0))
+        ttk.Label(hw, text=" | Без GPU = медленно", font=("Segoe UI", 8),
+                  foreground="#cc6600").pack(side="left", padx=(10, 0))
+
+        # Центр: тема
+        theme_frame = ttk.Frame(header); theme_frame.pack(side="left", padx=(30, 0))
+        ttk.Label(theme_frame, text="Тема:", font=("Segoe UI", 9)).pack(side="left", padx=(0, 4))
+        self.thm_light = ttk.Button(theme_frame, text="☀", width=3,
+                                     command=lambda: self._set_theme("light"))
+        self.thm_light.pack(side="left", padx=1)
+        self.thm_dark = ttk.Button(theme_frame, text="☾", width=3,
+                                    command=lambda: self._set_theme("dark"))
+        self.thm_dark.pack(side="left", padx=1)
+        self.thm_system = ttk.Button(theme_frame, text="🖥", width=3,
+                                      command=lambda: self._set_theme("system"))
+        self.thm_system.pack(side="left", padx=1)
+
+        # Контекстное меню
+        cm = ttk.Button(theme_frame, text="📎", width=3,
+                        command=self._toggle_context_menu)
+        cm.pack(side="left", padx=(8, 0))
+        self._cm_update_label()
+
+        # О программе
+        ttk.Button(theme_frame, text="?", width=2, command=self._show_about).pack(side="left", padx=(8, 0))
+
+        # Правая: режим
+        mode_frame = ttk.Frame(header); mode_frame.pack(side="right")
+        ttk.Label(mode_frame, text="Режим:", font=("Segoe UI", 9)).pack(side="left", padx=(0, 6))
+        self.mode_btn_simple = ttk.Button(mode_frame, text="Простой", width=10,
+                                          command=lambda: self._set_mode(False))
+        self.mode_btn_simple.pack(side="left", padx=(0, 1))
+        self.mode_btn_dev = ttk.Button(mode_frame, text="Разработчик", width=14,
+                                       command=lambda: self._set_mode(True))
+        self.mode_btn_dev.pack(side="left")
+        self._update_mode_buttons()
+
+    # ==================================================================
+    # Mode
+    # ==================================================================
+
+    def _set_mode(self, dev):
+        if dev and not self._dev_warned:
+            ok = messagebox.askokcancel(
+                "Режим разработчика",
+                "Открывает ВСЕ параметры кодирования.\n\n"
+                "Изменение без понимания может ухудшить качество,\n"
+                "сломать файл или сделать кодирование крайне долгим.\n\nПродолжить?",
+            )
+            if not ok: return
+            self._dev_warned = True
+        self.dev_mode = dev
+        self._update_mode_buttons()
+        self._tab_compress_mode()
+        self._tab_filters_mode()
+        self._tab_convert_mode()
+
+    def _update_mode_buttons(self):
+        if self.dev_mode:
+            self.mode_btn_simple.state(["!pressed"]); self.mode_btn_dev.state(["pressed"])
+        else:
+            self.mode_btn_simple.state(["pressed"]); self.mode_btn_dev.state(["!pressed"])
+
+    # ==================================================================
+    # Helpers
+    # ==================================================================
+
+    def _drop_entry(self, parent, row, col=0, colspan=3, label="Файл:",
+                    sticky="ew", pady=4, padx=12):
+        frame = ttk.Frame(parent)
+        frame.grid(row=row, column=col, columnspan=colspan, sticky=sticky, pady=pady, padx=padx)
+        ttk.Label(frame, text=label).pack(side="left")
+        var = tk.StringVar()
+        entry = ttk.Entry(frame, textvariable=var)
+        entry.pack(side="left", fill="x", expand=True, padx=6)
+        entry.drop_target_register(DND_FILES)
+        entry.dnd_bind("<<Drop>>", lambda e: self._on_drop(var, e))
+        ttk.Button(frame, text="Обзор", command=lambda: self._pick_file(var)).pack(side="left")
+        return var
+
+    def _on_drop(self, var, event):
+        path = event.data.strip()
+        if path.startswith("{") and path.endswith("}"): path = path[1:-1]
+        if os.path.isfile(path):
+            var.set(path)
+            if hasattr(self, "_active_info_label"):
+                self._show_video_info(var, self._active_info_label)
+
+    def _pick_file(self, var, filetypes=None):
+        if filetypes is None:
+            filetypes = [("Видео", "*.mp4 *.mov *.avi *.mkv *.webm *.m4v"), ("Все", "*.*")]
+        path = filedialog.askopenfilename(title="Выберите файл", filetypes=filetypes)
+        if path: var.set(path)
+
+    def _pick_image(self, var):
+        path = filedialog.askopenfilename(
+            title="Выберите изображение",
+            filetypes=[("Изображения", "*.png *.jpg *.jpeg *.bmp"), ("Все", "*.*")])
+        if path: var.set(path)
+
+    def _pick_folder(self, var):
+        path = filedialog.askdirectory(title="Выберите папку")
+        if path: var.set(path)
+
+    def _pick_audio(self, var):
+        path = filedialog.askopenfilename(
+            title="Выберите аудио",
+            filetypes=[("Аудио", "*.mp3 *.aac *.wav *.m4a *.ogg *.wma *.flac"), ("Все", "*.*")])
+        if path: var.set(path)
+
+    def _run_in_thread(self, target):
+        self.cancel_flag = False
+        self.progress["value"] = 0
+        self.eta_var.set("")
+        self.result_var.set("")
+        self._op_start_time = time.time()
+        self.status_var.set("Выполнение...")
+        threading.Thread(target=target, daemon=True).start()
+
+    def _progress(self, pct, eta=""):
+        self.root.after(0, lambda: self.progress.configure(value=pct))
+        if eta: self.root.after(0, lambda: self.eta_var.set(f"Осталось: {eta}"))
+
+    def _check_cancel(self): return self.cancel_flag
+
+    def _done(self, before_size, after_size, out_path):
+        ratio = before_size / after_size if after_size > 0 else 1
+        elapsed = time.time() - self._op_start_time
+        self.root.after(0, lambda: self.progress.configure(value=100))
+        self.root.after(0, lambda: self.eta_var.set(""))
+        self.root.after(0, lambda: self.status_var.set(f"Готово за {elapsed:.0f}с"))
+        self.root.after(0, lambda: self.result_var.set(
+            f"{format_size(before_size)} → {format_size(after_size)} (в {ratio:.1f} раз) | {out_path}"))
+
+    def _error(self, msg):
+        self.root.after(0, lambda: self.status_var.set("Ошибка"))
+        self.root.after(0, lambda: self.eta_var.set(""))
+        self.root.after(0, lambda: self._show_error_dialog(msg))
+
+    def _show_error_dialog(self, msg):
+        """Показывает ошибку в диалоге с возможностью копирования текста."""
+        dlg = tk.Toplevel(self.root)
+        dlg.title("Ошибка")
+        dlg.geometry("550x300")
+        dlg.resizable(True, True)
+        dlg.transient(self.root)
+        dlg.grab_set()
+        frame = ttk.Frame(dlg, padding=12)
+        frame.pack(fill="both", expand=True)
+        ttk.Label(frame, text="Произошла ошибка (текст можно выделить и скопировать):",
+                  font=("Segoe UI", 9)).pack(anchor="w", pady=(0, 6))
+        txt = tk.Text(frame, wrap="word", font=("Consolas", 9), height=10)
+        txt.pack(fill="both", expand=True)
+        txt.insert("1.0", msg)
+        txt.configure(state="disabled")
+        btn = ttk.Button(frame, text="OK", command=dlg.destroy)
+        btn.pack(pady=(8, 0))
+        dlg.wait_window()
+
+    def _show_video_info(self, path_var, label_widget):
+        path = path_var.get()
+        if not path or not os.path.isfile(path): return
+        try:
+            info = get_info(path)
+            if info.get("width"):
+                size = os.path.getsize(path); dur = float(info.get("duration", 0))
+                br = int(info.get("bit_rate", 0)) / 1000
+                label_widget.configure(
+                    text=f"{format_size(size)}, {info['width']}x{info['height']}, "
+                         f"{format_duration(dur)}, {info.get('codec_name','?')}, {br:.0f} кбит/с")
+        except Exception: pass
+
+    def _show_estimate(self, path, preset, label_widget):
+        try:
+            lo, hi = estimate_size(path, preset)
+            if lo > 0:
+                label_widget.configure(text=f"Прогноз: {lo}-{hi} МБ ({PRESET_LABELS.get(preset, preset)})")
+        except Exception: pass
+
+    def _extract_frame(self, path, timestamp, output_png):
+        """Извлекает кадр в PNG."""
+        ffmpeg = find_ffmpeg()
+        import subprocess
+        subprocess.run([
+            ffmpeg, "-hide_banner", "-ss", str(timestamp), "-i", path,
+            "-vframes", "1", "-q:v", "2", "-y", output_png,
+        ], capture_output=True, check=True)
+
+    def _psnr_compare(self, orig, comp, callback):
+        """Запускает PSNR сравнение и возвращает результат через callback."""
+        ffmpeg = find_ffmpeg()
+        import subprocess as sp
+        cmd = [
+            ffmpeg, "-hide_banner",
+            "-i", orig, "-i", comp,
+            "-lavfi", "[0:v][1:v]psnr",
+            "-f", "null", "NUL",
+        ]
+        proc = sp.Popen(cmd, stdout=sp.PIPE, stderr=sp.PIPE,
+                         text=True, encoding="utf-8", errors="replace")
+        import re
+        out = ""
+        for line in proc.stderr:
+            if self.cancel_flag:
+                proc.terminate(); break
+            if "PSNR" in line:
+                out = line
+        proc.wait()
+        # Parse "PSNR y:40.29 u:46.45 v:46.62 average:41.57"
+        m = re.search(r"PSNR\s+y:([\d.]+)\s+u:([\d.]+)\s+v:([\d.]+)\s+average:([\d.]+)", out)
+        if m:
+            result = {"y": float(m.group(1)), "u": float(m.group(2)),
+                      "v": float(m.group(3)), "avg": float(m.group(4))}
+            callback(result)
+        else:
+            callback(None)
+
+    # ==================================================================
+    # Tab 1: Сжатие
+    # ==================================================================
+    def _tab_compress(self):
+        tab = ttk.Frame(self.notebook)
+        self.notebook.add(tab, text="Сжатие")
+        tab.columnconfigure(0, weight=1)
+        self.cp_file = self._drop_entry(tab, 0, label="Видео:")
+        self._active_info_label = tk.StringVar()
+        cp_info = ttk.Label(tab, text="", font=("Segoe UI", 9))
+        cp_info.grid(row=1, column=0, columnspan=3, sticky="w", padx=12, pady=2)
+        self.cp_file.trace_add("write", lambda *a: (
+            self._show_video_info(self.cp_file, cp_info),
+            self._show_estimate(self.cp_file.get(), self.cp_preset.get(), self.cp_est)
+        ))
+
+        self.cp_simple = ttk.Frame(tab)
+        self.cp_simple.grid(row=2, column=0, columnspan=3, sticky="w", padx=12, pady=2)
+        ttk.Label(self.cp_simple, text="Качество:").grid(row=0, column=0, sticky="w")
+        self.cp_preset = tk.StringVar(value="balanced")
+        c = ttk.Combobox(self.cp_simple, textvariable=self.cp_preset,
+                         values=list(PRESET_LABELS.keys()), state="readonly", width=20)
+        c.grid(row=0, column=1, sticky="w", padx=6)
+        pl = ttk.Label(self.cp_simple, text=PRESET_LABELS["balanced"])
+        pl.grid(row=0, column=2, sticky="w", padx=6)
+        c.bind("<<ComboboxSelected>>", lambda e: (
+            pl.configure(text=PRESET_LABELS.get(self.cp_preset.get(), "")),
+            self._show_estimate(self.cp_file.get(), self.cp_preset.get(), self.cp_est)))
+        self.cp_est = ttk.Label(tab, text="", font=("Segoe UI", 9))
+        self.cp_est.grid(row=3, column=0, columnspan=3, sticky="w", padx=12, pady=(0, 4))
+        self._build_cp_dev(tab)
+        bf = ttk.Frame(tab)
+        bf.grid(row=10, column=0, columnspan=3, pady=8, padx=12, sticky="w")
+        ttk.Button(bf, text="Сжать", command=self._run_compress).pack(side="left")
+        ttk.Button(bf, text="Отмена",
+                   command=lambda: setattr(self, "cancel_flag", True)).pack(side="left", padx=8)
+        self._tab_compress_mode()
+
+    def _build_cp_dev(self, tab):
+        self.cp_dev = ttk.LabelFrame(tab, text="Параметры разработчика", padding=8)
+        self.cp_dev.grid(row=4, column=0, columnspan=3, sticky="ew", padx=12, pady=4)
+        for row in range(6): self.cp_dev.columnconfigure(row, weight=0)
+        self.cp_dev.columnconfigure(3, weight=1)
+
+        ttk.Label(self.cp_dev, text="Качество:").grid(row=0, column=0, sticky="w")
+        self.cp_quality = tk.IntVar(value=25)
+        ttk.Scale(self.cp_dev, from_=0, to=51, variable=self.cp_quality, orient="horizontal", length=160,
+                  command=lambda v: self.cp_qval.configure(text=str(int(float(v))))).grid(row=0, column=1, sticky="w", padx=6)
+        self.cp_qval = ttk.Label(self.cp_dev, text="25", width=3); self.cp_qval.grid(row=0, column=2, sticky="w")
+        ttk.Label(self.cp_dev, text="0=lossless 20=vis.lossless 25=balanced 32=tiny",
+                  font=("Segoe UI", 8)).grid(row=0, column=3, sticky="w", padx=6)
+
+        ttk.Label(self.cp_dev, text="GOP:").grid(row=1, column=0, sticky="w", pady=(4, 0))
+        self.cp_gop = tk.IntVar(value=300)
+        ttk.Scale(self.cp_dev, from_=10, to=1000, variable=self.cp_gop, orient="horizontal", length=160,
+                  command=lambda v: self.cp_gval.configure(text=str(int(float(v))))).grid(row=1, column=1, sticky="w", padx=6, pady=(4, 0))
+        self.cp_gval = ttk.Label(self.cp_dev, text="300", width=4); self.cp_gval.grid(row=1, column=2, sticky="w", pady=(4, 0))
+        ttk.Label(self.cp_dev, text="I-кадр каждые N кадров", font=("Segoe UI", 8)).grid(row=1, column=3, sticky="w", padx=6, pady=(4, 0))
+
+        ttk.Label(self.cp_dev, text="B-фреймы:").grid(row=2, column=0, sticky="w", pady=(4, 0))
+        self.cp_bf = tk.IntVar(value=7)
+        ttk.Scale(self.cp_dev, from_=0, to=16, variable=self.cp_bf, orient="horizontal", length=160,
+                  command=lambda v: self.cp_bfval.configure(text=str(int(float(v))))).grid(row=2, column=1, sticky="w", padx=6, pady=(4, 0))
+        self.cp_bfval = ttk.Label(self.cp_dev, text="7", width=3); self.cp_bfval.grid(row=2, column=2, sticky="w", pady=(4, 0))
+        ttk.Label(self.cp_dev, text="0=без B-фреймов 4-7=оптимально", font=("Segoe UI", 8)).grid(row=2, column=3, sticky="w", padx=6, pady=(4, 0))
+
+        ttk.Label(self.cp_dev, text="Энкодер:").grid(row=3, column=0, sticky="w", pady=(6, 0))
+        self.cp_encoder = tk.StringVar(value="auto")
+        ttk.Combobox(self.cp_dev, textvariable=self.cp_encoder,
+                     values=["auto"] + list(ENCODER_META.keys()), state="readonly", width=16).grid(
+            row=3, column=1, sticky="w", padx=6, pady=(6, 0))
+        ttk.Label(self.cp_dev, text="Preset:").grid(row=3, column=2, sticky="w", padx=(16, 0), pady=(6, 0))
+        self.cp_speed = tk.StringVar(value="medium")
+        ttk.Combobox(self.cp_dev, textvariable=self.cp_speed,
+                     values=["ultrafast","superfast","veryfast","faster","fast","medium","slow","slower","veryslow"],
+                      state="readonly", width=12).grid(row=3, column=3, sticky="w", padx=6, pady=(6, 0))
+
+        # Пользовательские пресеты
+        ttk.Label(self.cp_dev, text="Свои пресеты:").grid(row=4, column=0, sticky="w", pady=(8, 0))
+        self.cp_user_preset = tk.StringVar(value="")
+        self.cp_user_combo = ttk.Combobox(self.cp_dev, textvariable=self.cp_user_preset,
+                                          values=[], state="readonly", width=18)
+        self.cp_user_combo.grid(row=4, column=1, sticky="w", padx=6, pady=(8, 0))
+        self.cp_user_combo.bind("<<ComboboxSelected>>", self._cp_load_user_preset)
+        ttk.Button(self.cp_dev, text="Сохранить", command=self._cp_save_preset).grid(
+            row=4, column=2, sticky="w", padx=(6, 0), pady=(8, 0))
+        ttk.Button(self.cp_dev, text="Удалить", command=self._cp_delete_preset).grid(
+            row=4, column=3, sticky="w", padx=6, pady=(8, 0))
+        self._cp_refresh_user_presets()
+
+        ttk.Label(self.cp_dev, text="Команда ffmpeg:").grid(row=5, column=0, sticky="w", pady=(8, 0))
+        self.cp_cmd = tk.Text(self.cp_dev, height=2, width=70, font=("Consolas", 8), state="disabled")
+        self.cp_cmd.grid(row=6, column=0, columnspan=4, sticky="ew", pady=(2, 0))
+
+    def _tab_compress_mode(self):
+        if self.dev_mode: self.cp_simple.grid_remove(); self.cp_dev.grid()
+        else: self.cp_simple.grid(); self.cp_dev.grid_remove()
+
+    def _cp_refresh_user_presets(self):
+        names = list_presets()
+        self.cp_user_combo.configure(values=names)
+
+    def _cp_save_preset(self):
+        name = self.cp_user_preset.get().strip()
+        if not name:
+            messagebox.showwarning("Пресет", "Введите имя пресета"); return
+        settings = {
+            "quality": self.cp_quality.get(),
+            "gop": self.cp_gop.get(),
+            "bf": self.cp_bf.get(),
+            "encoder": self.cp_encoder.get(),
+            "speed": self.cp_speed.get(),
+        }
+        save_preset(name, settings)
+        self._cp_refresh_user_presets()
+        self.cp_user_preset.set(name)
+        self.status_var.set(f"Пресет '{name}' сохранён")
+
+    def _cp_delete_preset(self):
+        name = self.cp_user_preset.get()
+        if not name: return
+        if messagebox.askyesno("Удалить", f"Удалить пресет '{name}'?"):
+            delete_preset(name)
+            self._cp_refresh_user_presets()
+            self.cp_user_preset.set("")
+            self.status_var.set(f"Пресет '{name}' удалён")
+
+    def _cp_load_user_preset(self, event=None):
+        name = self.cp_user_preset.get()
+        presets = load_presets()
+        if name in presets:
+            s = presets[name]
+            self.cp_quality.set(s.get("quality", 25))
+            self.cp_qval.configure(text=str(s.get("quality", 25)))
+            self.cp_gop.set(s.get("gop", 300))
+            self.cp_gval.configure(text=str(s.get("gop", 300)))
+            self.cp_bf.set(s.get("bf", 7))
+            self.cp_bfval.configure(text=str(s.get("bf", 7)))
+            self.cp_encoder.set(s.get("encoder", "auto"))
+            self.cp_speed.set(s.get("speed", "medium"))
+
+    def _run_compress(self):
+        path = self.cp_file.get().strip()
+        if not os.path.isfile(path): messagebox.showwarning("Файл", "Выберите видеофайл"); return
+        before = os.path.getsize(path)
+        if self.dev_mode:
+            ename = self.cp_encoder.get()
+            encoder = ename if ename != "auto" else detect_gpu_encoder()
+            enc_meta = ENCODER_META[encoder]; enc_type = enc_meta["type"]
+            q, g, bf, speed = self.cp_quality.get(), self.cp_gop.get(), self.cp_bf.get(), self.cp_speed.get()
+            cmd_parts = [f"ffmpeg -i input.mp4 -c:v {encoder}"]
+            if enc_type == "cpu": cmd_parts.append(f"-crf {q} -preset {speed} -g {g} -bf {bf}")
+            elif enc_type == "qsv": cmd_parts.append(f"-global_quality {q} -preset {speed} -g {g} -bf {bf}")
+            elif enc_type == "nvenc": cmd_parts.append(f"-qp {q} -preset {speed} -g {g} -bf {bf}")
+            elif enc_type == "amf": cmd_parts.append(f"-qp_i {q} -qp_p {q} -qp_b {q} -preset {speed} -g {g} -bf {bf}")
+            cmd_parts.append("-c:a aac -b:a 192k output.mp4")
+            self.cp_cmd.configure(state="normal"); self.cp_cmd.delete("1.0", "end")
+            self.cp_cmd.insert("1.0", " \\\n    ".join(cmd_parts)); self.cp_cmd.configure(state="disabled")
+
+            from videotools.compress import build_cmd
+            out_path = path.rsplit(".", 1)[0] + "_dev.mp4"
+            info = get_info(path); total_dur = float(info.get("duration", 0))
+            import subprocess
+            def target():
+                try:
+                    al = build_cmd(path, out_path, encoder, q, speed, g, enc_type)
+                    if "-bf" in al: al[al.index("-bf") + 1] = str(bf)
+                    else: al.insert(-4, "-bf"); al.insert(-4, str(bf))
+                    rc, cancelled = run_ffmpeg(al, self._progress, self._check_cancel, total_dur)
+                    if cancelled: self.root.after(0, lambda: self.status_var.set("Отменено")); return
+                    if rc != 0: raise subprocess.CalledProcessError(rc, al)
+                    self._done(before, os.path.getsize(out_path), out_path)
+                except Exception as e: self._error(str(e))
+        else:
+            preset = self.cp_preset.get()
+            def target():
+                try:
+                    out, c = compress(path, preset=preset, progress_callback=self._progress, cancel_check=self._check_cancel)
+                    if c: self.root.after(0, lambda: self.status_var.set("Отменено")); return
+                    self._done(before, os.path.getsize(out), out)
+                except Exception as e: self._error(str(e))
+        self._run_in_thread(target)
+
+    # ==================================================================
+    # Tab 2: Обрезка  (сокращённо)
+    # ==================================================================
+    def _tab_trim(self):
+        tab = ttk.Frame(self.notebook); self.notebook.add(tab, text="Обрезка")
+        tab.columnconfigure(0, weight=1)
+        self.tr_file = self._drop_entry(tab, 0, label="Видео:")
+        f = ttk.Frame(tab); f.grid(row=1, column=0, columnspan=3, sticky="w", padx=12, pady=4)
+        ttk.Label(f, text="Начало (сек):").pack(side="left")
+        self.tr_start = tk.StringVar(value="0"); ttk.Entry(f, textvariable=self.tr_start, width=8).pack(side="left", padx=6)
+        ttk.Label(f, text="Конец (0=до конца):").pack(side="left", padx=(12, 0))
+        self.tr_end = tk.StringVar(value="0"); ttk.Entry(f, textvariable=self.tr_end, width=8).pack(side="left", padx=6)
+        ttk.Label(tab, text="Быстрая обрезка без перекодирования (может быть неточной).",
+                  font=("Segoe UI", 8), foreground="#888").grid(row=2, column=0, columnspan=3, sticky="w", padx=12, pady=(2, 8))
+        bf = ttk.Frame(tab); bf.grid(row=3, column=0, columnspan=3, pady=6, padx=12, sticky="w")
+        ttk.Button(bf, text="Обрезать", command=self._run_trim).pack(side="left")
+        ttk.Button(bf, text="Отмена", command=lambda: setattr(self, "cancel_flag", True)).pack(side="left", padx=8)
+
+    def _run_trim(self):
+        path = self.tr_file.get().strip()
+        if not os.path.isfile(path): messagebox.showwarning("Файл", "Выберите видеофайл"); return
+        before = os.path.getsize(path)
+        s = float(self.tr_start.get() or 0); e = float(self.tr_end.get() or 0)
+        if e <= 0: e = None
+        def target():
+            try:
+                out, c = trim(path, start_sec=s if s > 0 else None, end_sec=e,
+                              progress_callback=self._progress, cancel_check=self._check_cancel)
+                if c: self.root.after(0, lambda: self.status_var.set("Отменено")); return
+                self._done(before, os.path.getsize(out), out)
+            except Exception as ex: self._error(str(ex))
+        self._run_in_thread(target)
+
+    # ==================================================================
+    # Tab 3: Склейка
+    # ==================================================================
+    def _tab_concat(self):
+        tab = ttk.Frame(self.notebook); self.notebook.add(tab, text="Склейка")
+        tab.columnconfigure(0, weight=1)
+        ttk.Label(tab, text="Файлы (по одному на строку):").grid(row=0, column=0, sticky="w", padx=12, pady=(6,2))
+        self.cc_text = tk.Text(tab, height=5, width=68)
+        self.cc_text.grid(row=1, column=0, columnspan=3, sticky="ew", padx=12, pady=2)
+        br = ttk.Frame(tab); br.grid(row=2, column=0, columnspan=3, sticky="w", padx=12, pady=2)
+        ttk.Button(br, text="Добавить файлы", command=self._add_concat_files).pack(side="left")
+        ttk.Button(br, text="Очистить", command=lambda: self.cc_text.delete("1.0","end")).pack(side="left", padx=6)
+        ttk.Label(tab, text="Переход:").grid(row=3, column=0, sticky="w", padx=12, pady=(6,2))
+        self.cc_trans = tk.StringVar(value="none")
+        ttk.Radiobutton(tab, text="Без перехода", variable=self.cc_trans, value="none").grid(row=3, column=1, sticky="w", padx=6)
+        ttk.Radiobutton(tab, text="Затемнение", variable=self.cc_trans, value="fade").grid(row=3, column=2, sticky="w", padx=6)
+        bf = ttk.Frame(tab); bf.grid(row=4, column=0, columnspan=3, pady=8, padx=12, sticky="w")
+        ttk.Button(bf, text="Склеить", command=self._run_concat).pack(side="left")
+        ttk.Button(bf, text="Отмена", command=lambda: setattr(self, "cancel_flag", True)).pack(side="left", padx=8)
+
+    def _add_concat_files(self):
+        paths = filedialog.askopenfilenames(title="Выберите видео (в нужном порядке)",
+                                            filetypes=[("Видео", "*.mp4 *.mov *.avi *.mkv"), ("Все", "*.*")])
+        for p in paths: self.cc_text.insert("end", p + "\n")
+
+    def _run_concat(self):
+        paths = [l.strip() for l in self.cc_text.get("1.0","end").split("\n") if l.strip()]
+        if len(paths) < 2: messagebox.showwarning("Файлы", "Добавьте минимум 2 видео"); return
+        trans = self.cc_trans.get()
+        def target():
+            try:
+                base, _ = os.path.splitext(paths[0]); out_path = f"{base}_joined.mp4"
+                before = sum(os.path.getsize(p) for p in paths if os.path.isfile(p))
+                out, c = concat(paths, output_path=out_path, transition=trans,
+                                progress_callback=self._progress, cancel_check=self._check_cancel)
+                if c: self.root.after(0, lambda: self.status_var.set("Отменено")); return
+                self._done(before, os.path.getsize(out), out)
+            except Exception as ex: self._error(str(ex))
+        self._run_in_thread(target)
+
+    # ==================================================================
+    # Tab 4: Фильтры
+    # ==================================================================
+    def _tab_filters(self):
+        tab = ttk.Frame(self.notebook); self.notebook.add(tab, text="Фильтры")
+        tab.columnconfigure(0, weight=1)
+        self.fl_file = self._drop_entry(tab, 0, label="Видео:")
+        self.fl_simple = ttk.Frame(tab); self.fl_simple.grid(row=1, column=0, columnspan=3, sticky="w", padx=12, pady=4)
+        ttk.Label(self.fl_simple, text="Denoise:").grid(row=0, column=0, sticky="w", pady=2)
+        self.fl_dn = tk.StringVar(value="off")
+        ttk.Combobox(self.fl_simple, textvariable=self.fl_dn, values=["off","light","medium","strong"],
+                     state="readonly", width=10).grid(row=0, column=1, sticky="w", padx=6)
+        ttk.Label(self.fl_simple, text="Sharpen:").grid(row=0, column=2, sticky="w", padx=(16,0), pady=2)
+        self.fl_sh = tk.StringVar(value="off")
+        ttk.Combobox(self.fl_simple, textvariable=self.fl_sh, values=["off","light","medium","strong"],
+                     state="readonly", width=10).grid(row=0, column=3, sticky="w", padx=6)
+        ttk.Label(self.fl_simple, text="Качество:").grid(row=1, column=0, sticky="w", pady=(8,2))
+        self.fl_preset = tk.StringVar(value="balanced")
+        ttk.Combobox(self.fl_simple, textvariable=self.fl_preset,
+                     values=list(PRESET_LABELS.keys()), state="readonly", width=14).grid(row=1, column=1, sticky="w", padx=6)
+
+        self.fl_dev = ttk.LabelFrame(tab, text="Разработчик: цветокоррекция", padding=8)
+        self.fl_dev.grid(row=2, column=0, columnspan=3, sticky="ew", padx=12, pady=4)
+        ttk.Label(self.fl_dev, text="Яркость:").grid(row=0, column=0, sticky="w")
+        self.fl_bright = tk.DoubleVar(value=0.0)
+        ttk.Scale(self.fl_dev, from_=-0.5, to=0.5, variable=self.fl_bright, orient="horizontal", length=140,
+                  command=lambda v: self.fl_bval.configure(text=f"{float(v):.2f}")).grid(row=0, column=1, sticky="w", padx=6)
+        self.fl_bval = ttk.Label(self.fl_dev, text="0.00", width=5); self.fl_bval.grid(row=0, column=2, sticky="w")
+        ttk.Label(self.fl_dev, text="Контраст:").grid(row=0, column=3, sticky="w", padx=(16,0))
+        self.fl_contrast = tk.DoubleVar(value=1.0)
+        ttk.Scale(self.fl_dev, from_=0.5, to=2.0, variable=self.fl_contrast, orient="horizontal", length=140,
+                  command=lambda v: self.fl_cval.configure(text=f"{float(v):.2f}")).grid(row=0, column=4, sticky="w", padx=6)
+        self.fl_cval = ttk.Label(self.fl_dev, text="1.00", width=5); self.fl_cval.grid(row=0, column=5, sticky="w")
+        ttk.Label(self.fl_dev, text="Насыщенность:").grid(row=1, column=0, sticky="w", pady=(4,0))
+        self.fl_sat = tk.DoubleVar(value=1.0)
+        ttk.Scale(self.fl_dev, from_=0.0, to=3.0, variable=self.fl_sat, orient="horizontal", length=140,
+                  command=lambda v: self.fl_sval.configure(text=f"{float(v):.2f}")).grid(row=1, column=1, sticky="w", padx=6, pady=(4,0))
+        self.fl_sval = ttk.Label(self.fl_dev, text="1.00", width=5); self.fl_sval.grid(row=1, column=2, sticky="w", pady=(4,0))
+        ttk.Label(tab, text="Denoise убирает шум, Sharpen добавляет чёткость.",
+                  font=("Segoe UI", 8)).grid(row=3, column=0, columnspan=3, sticky="w", padx=12, pady=(2,6))
+        bf = ttk.Frame(tab); bf.grid(row=4, column=0, columnspan=3, pady=6, padx=12, sticky="w")
+        ttk.Button(bf, text="Применить", command=self._run_filters).pack(side="left")
+        ttk.Button(bf, text="Отмена", command=lambda: setattr(self, "cancel_flag", True)).pack(side="left", padx=8)
+        self._tab_filters_mode()
+
+    def _tab_filters_mode(self):
+        if self.dev_mode: self.fl_dev.grid()
+        else: self.fl_dev.grid_remove()
+
+    def _run_filters(self):
+        path = self.fl_file.get().strip()
+        if not os.path.isfile(path): messagebox.showwarning("Файл", "Выберите видеофайл"); return
+        before = os.path.getsize(path)
+        ek = {}
+        if self.dev_mode:
+            ek = {"brightness": self.fl_bright.get(), "contrast": self.fl_contrast.get(),
+                  "saturation": self.fl_sat.get()}
+        def target():
+            try:
+                out, c = apply_filters(path, denoise=self.fl_dn.get(), sharpen=self.fl_sh.get(),
+                                       preset=self.fl_preset.get(), progress_callback=self._progress,
+                                       cancel_check=self._check_cancel, **ek)
+                if c: self.root.after(0, lambda: self.status_var.set("Отменено")); return
+                self._done(before, os.path.getsize(out), out)
+            except Exception as ex: self._error(str(ex))
+        self._run_in_thread(target)
+
+    # ==================================================================
+    # Tab 5: Конвертация
+    # ==================================================================
+    def _tab_convert(self):
+        tab = ttk.Frame(self.notebook); self.notebook.add(tab, text="Конв.")
+        tab.columnconfigure(0, weight=1)
+        self.cv_file = self._drop_entry(tab, 0, label="Видео:")
+        self.cv_simple = ttk.Frame(tab); self.cv_simple.grid(row=1, column=0, columnspan=3, sticky="w", padx=12, pady=4)
+        ttk.Label(self.cv_simple, text="Целевой FPS:").grid(row=0, column=0, sticky="w")
+        self.cv_fps = tk.StringVar(value="60")
+        ttk.Combobox(self.cv_simple, textvariable=self.cv_fps, values=["24","30","60","120"],
+                     state="readonly", width=6).grid(row=0, column=1, sticky="w", padx=6)
+        ttk.Label(self.cv_simple, text="Качество:").grid(row=0, column=2, sticky="w", padx=(16,0))
+        self.cv_preset = tk.StringVar(value="balanced")
+        ttk.Combobox(self.cv_simple, textvariable=self.cv_preset,
+                     values=list(PRESET_LABELS.keys()), state="readonly", width=14).grid(row=0, column=3, sticky="w", padx=6)
+
+        self.cv_dev = ttk.Frame(tab); self.cv_dev.grid(row=2, column=0, columnspan=3, sticky="w", padx=12, pady=4)
+        ttk.Label(self.cv_dev, text="Свой FPS:").pack(side="left")
+        self.cv_custom_fps = tk.StringVar(value="")
+        ttk.Entry(self.cv_dev, textvariable=self.cv_custom_fps, width=6).pack(side="left", padx=6)
+        ttk.Label(self.cv_dev, text="(напр. 48)", font=("Segoe UI", 8)).pack(side="left", padx=6)
+
+        # Замена аудио
+        self.cv_audio_frame = ttk.LabelFrame(tab, text="Замена аудиодорожки", padding=8)
+        self.cv_audio_frame.grid(row=3, column=0, columnspan=3, sticky="ew", padx=12, pady=6)
+        ttk.Label(self.cv_audio_frame, text="Аудиофайл:").grid(row=0, column=0, sticky="w")
+        self.cv_audio = tk.StringVar()
+        ttk.Entry(self.cv_audio_frame, textvariable=self.cv_audio).grid(row=0, column=1, sticky="ew", padx=6)
+        ttk.Button(self.cv_audio_frame, text="Обзор",
+                   command=lambda: self._pick_audio(self.cv_audio)).grid(row=0, column=2)
+        self.cv_audio_frame.columnconfigure(1, weight=1)
+
+        # Скорость
+        sp_frame = ttk.LabelFrame(tab, text="Скорость видео (slow-mo / fast-forward)", padding=6)
+        sp_frame.grid(row=4, column=0, columnspan=3, sticky="ew", padx=12, pady=6)
+        ttk.Label(sp_frame, text="Скорость:").pack(side="left")
+        self.cv_speed = tk.DoubleVar(value=1.0)
+        ttk.Scale(sp_frame, from_=0.25, to=4.0, variable=self.cv_speed, orient="horizontal", length=180,
+                  command=lambda v: self.cv_speed_val.configure(
+                      text=f"{float(v):.2f}x" if float(v) != 1.0 else "1.0x")).pack(side="left", padx=6)
+        self.cv_speed_val = ttk.Label(sp_frame, text="1.0x", width=6, font=("Segoe UI", 9, "bold"))
+        self.cv_speed_val.pack(side="left")
+        ttk.Label(sp_frame, text="0.25x=замедл.  1x=исход  2x=ускор.  4x=оч.быстро",
+                  font=("Segoe UI", 8)).pack(side="left", padx=6)
+        ttk.Button(sp_frame, text="Применить скорость", command=self._run_speed).pack(side="right", padx=(12, 0))
+
+        ttk.Label(tab, text="30→60: интерполяция (плавнее, файл БОЛЬШЕ). Без GPU — очень медленно.",
+                  font=("Segoe UI", 8), foreground="#cc6600").grid(row=5, column=0, columnspan=3, sticky="w", padx=12, pady=(2,4))
+        bf = ttk.Frame(tab); bf.grid(row=6, column=0, columnspan=3, pady=6, padx=12, sticky="w")
+        ttk.Button(bf, text="Конвертировать FPS", command=self._run_convert).pack(side="left")
+        ttk.Button(bf, text="Извлечь аудио", command=self._run_extract_audio).pack(side="left", padx=8)
+        ttk.Button(bf, text="Заменить аудио", command=self._run_replace_audio).pack(side="left", padx=8)
+        ttk.Button(bf, text="Отмена", command=lambda: setattr(self, "cancel_flag", True)).pack(side="left", padx=8)
+        self._tab_convert_mode()
+
+    def _tab_convert_mode(self):
+        if self.dev_mode: self.cv_dev.grid()
+        else: self.cv_dev.grid_remove()
+
+    def _run_convert(self):
+        path = self.cv_file.get().strip()
+        if not os.path.isfile(path): messagebox.showwarning("Файл", "Выберите видеофайл"); return
+        before = os.path.getsize(path)
+        custom = self.cv_custom_fps.get().strip()
+        tfps = int(custom) if custom else int(self.cv_fps.get())
+        def target():
+            try:
+                out, c = change_fps(path, target_fps=tfps, preset=self.cv_preset.get(),
+                                    progress_callback=self._progress, cancel_check=self._check_cancel)
+                if c: self.root.after(0, lambda: self.status_var.set("Отменено")); return
+                self._done(before, os.path.getsize(out), out)
+            except Exception as ex: self._error(str(ex))
+        self._run_in_thread(target)
+
+    def _run_extract_audio(self):
+        path = self.cv_file.get().strip()
+        if not os.path.isfile(path): messagebox.showwarning("Файл", "Выберите видеофайл"); return
+        before = os.path.getsize(path)
+        def target():
+            try:
+                out, c = extract_audio(path)
+                if c: self.root.after(0, lambda: self.status_var.set("Отменено")); return
+                self._done(before, os.path.getsize(out), out)
+            except Exception as ex: self._error(str(ex))
+        self._run_in_thread(target)
+
+    def _run_replace_audio(self):
+        path = self.cv_file.get().strip()
+        audio = self.cv_audio.get().strip()
+        if not os.path.isfile(path): messagebox.showwarning("Файл", "Выберите видеофайл"); return
+        if not os.path.isfile(audio): messagebox.showwarning("Файл", "Выберите аудиофайл"); return
+        before = os.path.getsize(path)
+        def target():
+            try:
+                out, c = replace_audio_fn(path, audio, progress_callback=self._progress,
+                                          cancel_check=self._check_cancel)
+                if c: self.root.after(0, lambda: self.status_var.set("Отменено")); return
+                self._done(before, os.path.getsize(out), out)
+            except Exception as ex: self._error(str(ex))
+        self._run_in_thread(target)
+
+    def _run_speed(self):
+        path = self.cv_file.get().strip()
+        if not os.path.isfile(path): messagebox.showwarning("Файл", "Выберите видеофайл"); return
+        before = os.path.getsize(path)
+        factor = self.cv_speed.get()
+        if factor == 1.0: messagebox.showinfo("Скорость", "Скорость не изменена (1.0x)"); return
+
+        def target():
+            try:
+                out, c = speed_fn(path, factor=factor, progress_callback=self._progress,
+                                  cancel_check=self._check_cancel)
+                if c: self.root.after(0, lambda: self.status_var.set("Отменено")); return
+                self._done(before, os.path.getsize(out), out)
+            except Exception as ex: self._error(str(ex))
+        self._run_in_thread(target)
+
+    # ==================================================================
+    # Tab 6: Водяной знак
+    # ==================================================================
+    def _tab_watermark(self):
+        tab = ttk.Frame(self.notebook); self.notebook.add(tab, text="Вод. знак")
+        tab.columnconfigure(0, weight=1)
+        self.wm_file = self._drop_entry(tab, 0, label="Видео:")
+        mf = ttk.Frame(tab); mf.grid(row=1, column=0, columnspan=3, sticky="w", padx=12, pady=4)
+        self.wm_mode = tk.StringVar(value="text")
+        ttk.Radiobutton(mf, text="Текст", variable=self.wm_mode, value="text", command=self._wm_toggle).pack(side="left")
+        ttk.Radiobutton(mf, text="Картинка", variable=self.wm_mode, value="image", command=self._wm_toggle).pack(side="left", padx=12)
+        ttk.Radiobutton(mf, text="GIF", variable=self.wm_mode, value="gif", command=self._wm_toggle).pack(side="left", padx=12)
+        self.wm_text_frame = ttk.Frame(tab); self.wm_text_frame.grid(row=2, column=0, columnspan=3, sticky="w", padx=12, pady=2)
+        ttk.Label(self.wm_text_frame, text="Текст:").pack(side="left")
+        self.wm_text = tk.StringVar(value=""); ttk.Entry(self.wm_text_frame, textvariable=self.wm_text, width=30).pack(side="left", padx=6)
+        self.wm_img_frame = ttk.Frame(tab); self.wm_img_frame.grid(row=3, column=0, columnspan=3, sticky="w", padx=12, pady=2)
+        ttk.Label(self.wm_img_frame, text="Изобр.:").pack(side="left")
+        self.wm_img = tk.StringVar(); ttk.Entry(self.wm_img_frame, textvariable=self.wm_img, width=30).pack(side="left", padx=6)
+        ttk.Button(self.wm_img_frame, text="Обзор", command=lambda: self._pick_image(self.wm_img)).pack(side="left")
+        self.wm_gif_frame = ttk.Frame(tab); self.wm_gif_frame.grid(row=3, column=0, columnspan=3, sticky="w", padx=12, pady=2)
+        ttk.Label(self.wm_gif_frame, text="GIF:").pack(side="left")
+        self.wm_gif = tk.StringVar(); ttk.Entry(self.wm_gif_frame, textvariable=self.wm_gif, width=30).pack(side="left", padx=6)
+        ttk.Button(self.wm_gif_frame, text="Обзор",
+                   command=lambda: self._pick_image(self.wm_gif)).pack(side="left")
+        pf = ttk.Frame(tab); pf.grid(row=4, column=0, columnspan=3, sticky="w", padx=12, pady=4)
+        ttk.Label(pf, text="Позиция:").pack(side="left")
+        self.wm_pos = tk.StringVar(value="bottom-right")
+        for v, l in [("top-left","↖"),("top-right","↗"),("bottom-left","↙"),("bottom-right","↘"),("center","◎")]:
+            ttk.Radiobutton(pf, text=l, variable=self.wm_pos, value=v).pack(side="left", padx=2)
+        ttk.Label(tab, text="Наложение требует перекодирования.",
+                  font=("Segoe UI", 8)).grid(row=5, column=0, columnspan=3, sticky="w", padx=12, pady=(2,6))
+        bf = ttk.Frame(tab); bf.grid(row=6, column=0, columnspan=3, pady=6, padx=12, sticky="w")
+        ttk.Button(bf, text="Наложить", command=self._run_watermark).pack(side="left")
+        ttk.Button(bf, text="Отмена", command=lambda: setattr(self, "cancel_flag", True)).pack(side="left", padx=8)
+        self._wm_toggle()
+
+    def _wm_toggle(self):
+        mode = self.wm_mode.get()
+        self.wm_text_frame.grid() if mode == "text" else self.wm_text_frame.grid_remove()
+        self.wm_img_frame.grid() if mode == "image" else self.wm_img_frame.grid_remove()
+        self.wm_gif_frame.grid() if mode == "gif" else self.wm_gif_frame.grid_remove()
+
+    def _run_watermark(self):
+        path = self.wm_file.get().strip()
+        if not os.path.isfile(path): messagebox.showwarning("Файл", "Выберите видеофайл"); return
+        before = os.path.getsize(path)
+        def target():
+            try:
+                if self.wm_mode.get() == "text":
+                    out, c = add_text(path, self.wm_text.get(), position=self.wm_pos.get(),
+                                      progress_callback=self._progress, cancel_check=self._check_cancel)
+                elif self.wm_mode.get() == "gif":
+                    gif = self.wm_gif.get().strip()
+                    if not os.path.isfile(gif): self._error("Выберите GIF"); return
+                    out, c = add_gif_overlay(path, gif, position=self.wm_pos.get(),
+                                             progress_callback=self._progress,
+                                             cancel_check=self._check_cancel)
+                else:
+                    img = self.wm_img.get().strip()
+                    if not os.path.isfile(img): self._error("Выберите изображение"); return
+                    out, c = add_watermark(path, img, position=self.wm_pos.get(),
+                                           progress_callback=self._progress, cancel_check=self._check_cancel)
+                if c: self.root.after(0, lambda: self.status_var.set("Отменено")); return
+                self._done(before, os.path.getsize(out), out)
+            except Exception as ex: self._error(str(ex))
+        self._run_in_thread(target)
+
+    # ==================================================================
+    # Tab 7: Пакетная обработка
+    # ==================================================================
+    def _tab_batch(self):
+        tab = ttk.Frame(self.notebook); self.notebook.add(tab, text="Пакет")
+        tab.columnconfigure(0, weight=1)
+        ff = ttk.Frame(tab); ff.grid(row=0, column=0, columnspan=3, sticky="ew", padx=12, pady=(8,4))
+        ttk.Label(ff, text="Папка с видео:").pack(side="left")
+        self.bt_folder = tk.StringVar(); ttk.Entry(ff, textvariable=self.bt_folder).pack(side="left", fill="x", expand=True, padx=6)
+        ttk.Button(ff, text="Обзор", command=lambda: self._pick_folder(self.bt_folder)).pack(side="left")
+        ttk.Button(ff, text="Сканировать", command=self._scan_folder).pack(side="left", padx=(6,0))
+        self.bt_list = tk.Text(tab, height=8, width=70)
+        self.bt_list.grid(row=1, column=0, columnspan=3, sticky="ew", padx=12, pady=2)
+        pf = ttk.Frame(tab); pf.grid(row=2, column=0, columnspan=3, sticky="w", padx=12, pady=4)
+        ttk.Label(pf, text="Качество:").pack(side="left")
+        self.bt_preset = tk.StringVar(value="balanced")
+        ttk.Combobox(pf, textvariable=self.bt_preset, values=list(PRESET_LABELS.keys()),
+                     state="readonly", width=14).pack(side="left", padx=6)
+        ttk.Label(pf, text=PRESET_LABELS["balanced"]).pack(side="left", padx=6)
+        ttk.Label(tab, text="Все видео из папки будут сжаты. Исходники не удаляются.",
+                  font=("Segoe UI", 8)).grid(row=3, column=0, columnspan=3, sticky="w", padx=12, pady=(2,6))
+        bf = ttk.Frame(tab); bf.grid(row=4, column=0, columnspan=3, pady=6, padx=12, sticky="w")
+        ttk.Button(bf, text="Обработать всё", command=self._run_batch).pack(side="left")
+        ttk.Button(bf, text="Отмена", command=lambda: setattr(self, "cancel_flag", True)).pack(side="left", padx=8)
+
+    def _scan_folder(self):
+        folder = self.bt_folder.get().strip()
+        if not os.path.isdir(folder): messagebox.showwarning("Папка", "Выберите папку"); return
+        videos = []
+        for f in os.listdir(folder):
+            if f.lower().endswith((".mp4",".mov",".avi",".mkv",".webm",".m4v")):
+                videos.append(os.path.join(folder, f))
+        self.bt_list.delete("1.0","end")
+        total = 0
+        for v in sorted(videos):
+            sz = os.path.getsize(v); total += sz
+            self.bt_list.insert("end", f"{format_size(sz):>8s}  {os.path.basename(v)}\n")
+        self.bt_list.insert("end", f"\n--- Всего: {len(videos)} файлов, {format_size(total)} ---\n")
+
+    def _run_batch(self):
+        folder = self.bt_folder.get().strip()
+        if not os.path.isdir(folder): messagebox.showwarning("Папка", "Выберите папку"); return
+        videos = []
+        for f in os.listdir(folder):
+            if f.lower().endswith((".mp4",".mov",".avi",".mkv",".webm",".m4v")):
+                videos.append(os.path.join(folder, f))
+        if not videos: messagebox.showwarning("Папка", "Нет видео в папке"); return
+        preset = self.bt_preset.get()
+        total_before = sum(os.path.getsize(v) for v in videos)
+        self.bt_list.delete("1.0","end")
+        def target():
+            total_after = 0; done = 0
+            for v in videos:
+                if self.cancel_flag: break
+                self.root.after(0, lambda v=v: self.bt_list.insert("end", f"Сжатие: {os.path.basename(v)}...\n"))
+                self.root.after(0, lambda: self.bt_list.see("end"))
+                try:
+                    out, cancelled = compress(v, preset=preset, progress_callback=self._progress, cancel_check=self._check_cancel)
+                    if cancelled: break
+                    after = os.path.getsize(out); total_after += after; done += 1
+                    r = os.path.getsize(v) / after
+                    self.root.after(0, lambda a=after, r=r, o=out:
+                        self.bt_list.insert("end", f"  OK: {format_size(a)} (в {r:.1f}x) → {os.path.basename(o)}\n"))
+                except Exception as e:
+                    self.root.after(0, lambda e=e: self.bt_list.insert("end", f"  ОШИБКА: {e}\n"))
+                self.root.after(0, lambda: self.bt_list.see("end"))
+            if self.cancel_flag:
+                self.root.after(0, lambda: self.status_var.set("Пакет: отменено"))
+            else:
+                self.root.after(0, lambda: self.progress.configure(value=100))
+                self.root.after(0, lambda: self.status_var.set(
+                    f"Пакет готов: {done}/{len(videos)}, {format_size(total_before)} → {format_size(total_after)}"))
+                self.root.after(0, lambda: self.bt_list.insert("end",
+                    f"\n=== Готово: {done} файлов, {format_size(total_before)} → {format_size(total_after)}\n"))
+                self.root.after(0, lambda: self.bt_list.see("end"))
+        self._run_in_thread(target)
+
+    # ==================================================================
+    # Tab 8: Сравнение качества
+    # ==================================================================
+    def _tab_compare(self):
+        tab = ttk.Frame(self.notebook); self.notebook.add(tab, text="Сравнение")
+        tab.columnconfigure(0, weight=1); tab.columnconfigure(1, weight=1)
+
+        ttk.Label(tab, text="Исходное видео:").grid(row=0, column=0, sticky="w", padx=12, pady=(8,2))
+        self.cm_orig = self._drop_entry(tab, 1, col=0, colspan=2, label="Оригинал:", padx=12)
+
+        ttk.Label(tab, text="Сжатое видео:").grid(row=2, column=0, sticky="w", padx=12, pady=(8,2))
+        self.cm_comp = self._drop_entry(tab, 3, col=0, colspan=2, label="Сжатое:", padx=12)
+
+        ttk.Label(tab, text="Метка времени (сек):").grid(row=4, column=0, sticky="w", padx=12, pady=(8,2))
+        frm = ttk.Frame(tab); frm.grid(row=5, column=0, columnspan=2, sticky="w", padx=12, pady=2)
+        self.cm_ts = tk.StringVar(value="0")
+        ttk.Entry(frm, textvariable=self.cm_ts, width=10).pack(side="left")
+        ttk.Label(frm, text="(секунда, для сравнения кадров)", font=("Segoe UI", 8)).pack(side="left", padx=6)
+
+        bf = ttk.Frame(tab); bf.grid(row=6, column=0, columnspan=2, pady=8, padx=12, sticky="w")
+        ttk.Button(bf, text="Сравнить (PSNR)", command=self._run_psnr).pack(side="left")
+        ttk.Button(bf, text="Извлечь кадры", command=self._run_extract_frames).pack(side="left", padx=8)
+        ttk.Button(bf, text="Отмена", command=lambda: setattr(self, "cancel_flag", True)).pack(side="left", padx=8)
+
+        self.cm_result = ttk.Label(tab, text="", font=("Segoe UI", 10))
+        self.cm_result.grid(row=7, column=0, columnspan=2, sticky="w", padx=12, pady=6)
+
+        self.cm_quality = ttk.Label(tab, text="", font=("Segoe UI", 9))
+        self.cm_quality.grid(row=8, column=0, columnspan=2, sticky="w", padx=12)
+
+        self.cm_log = tk.Text(tab, height=5, width=70, font=("Consolas", 8), state="disabled")
+        self.cm_log.grid(row=9, column=0, columnspan=2, sticky="ew", padx=12, pady=(4, 0))
+
+    def _run_psnr(self):
+        orig = self.cm_orig.get().strip()
+        comp = self.cm_comp.get().strip()
+        if not os.path.isfile(orig) or not os.path.isfile(comp):
+            messagebox.showwarning("Файлы", "Выберите оба видеофайла"); return
+        self.cancel_flag = False
+        self.cm_result.configure(text="Вычисление PSNR...")
+        self.cm_quality.configure(text="")
+        self.cm_log.configure(state="normal"); self.cm_log.delete("1.0","end")
+        self.cm_log.insert("1.0", f"Оригинал: {orig}\nСжатое: {comp}\nАнализ...\n")
+        self.cm_log.configure(state="disabled")
+
+        def cb(result):
+            if result:
+                y, u, v, avg = result["y"], result["u"], result["v"], result["avg"]
+                self.cm_result.configure(
+                    text=f"Y: {y:.2f} dB  |  U: {u:.2f} dB  |  V: {v:.2f} dB  |  Общий: {avg:.2f} dB")
+                if avg >= 40: q = "Визуально прозрачно — отличить невозможно"
+                elif avg >= 35: q = "Едва заметно при пристальном сравнении"
+                elif avg >= 30: q = "Заметно при сравнении"
+                else: q = "Значительная потеря качества"
+                self.cm_quality.configure(text=q)
+                self.cm_log.configure(state="normal"); self.cm_log.insert("end", f"\nPSNR: {avg:.2f} dB — {q}")
+                self.cm_log.configure(state="disabled")
+            else:
+                self.cm_result.configure(text="Не удалось вычислить PSNR")
+                self.cm_quality.configure(text="Возможно, видео разного размера или длительности")
+
+        threading.Thread(target=lambda: self._psnr_compare(orig, comp, cb), daemon=True).start()
+
+    def _run_extract_frames(self):
+        orig = self.cm_orig.get().strip()
+        comp = self.cm_comp.get().strip()
+        if not os.path.isfile(orig):
+            messagebox.showwarning("Файлы", "Выберите оба видеофайла"); return
+        try:
+            ts = float(self.cm_ts.get() or 0)
+        except ValueError:
+            messagebox.showwarning("Время", "Введите число (секунды)"); return
+        base, _ = os.path.splitext(orig)
+        png_orig = f"{base}_frame_orig.png"
+        png_comp = f"{base}_frame_comp.png"
+
+        self.cm_log.configure(state="normal"); self.cm_log.delete("1.0","end")
+        self.cm_log.insert("1.0", f"Извлечение кадра на {ts}с...\n")
+        self.cm_log.configure(state="disabled")
+
+        def target():
+            try:
+                import subprocess
+                self._extract_frame(orig, ts, png_orig)
+                if os.path.exists(comp):
+                    self._extract_frame(comp, ts, png_comp)
+                self.root.after(0, lambda: self.cm_log.configure(state="normal"))
+                self.root.after(0, lambda: self.cm_log.insert("end",
+                    f"Оригинал: {png_orig}\nСжатое: {png_comp}\nОткройте оба файла для визуального сравнения."))
+                self.root.after(0, lambda: self.cm_log.configure(state="disabled"))
+                self.root.after(0, lambda: self.cm_result.configure(text="Кадры извлечены"))
+                self.root.after(0, lambda: self.status_var.set(
+                    f"Кадры сохранены: ..._frame_orig.png, ..._frame_comp.png"))
+                import subprocess
+                subprocess.Popen(["explorer", "/select,", os.path.abspath(png_orig)])
+            except Exception as e:
+                self._error(str(e))
+        self._run_in_thread(target)
+
+    # ==================================================================
+    # Tab 9: Аудио
+    # ==================================================================
+
+    def _tab_audio(self):
+        tab = ttk.Frame(self.notebook)
+        self.notebook.add(tab, text="Аудио")
+        tab.columnconfigure(0, weight=1)
+
+        self.au_file = self._drop_entry(tab, 0, label="Видео:")
+
+        # Громкость
+        f1 = ttk.Frame(tab)
+        f1.grid(row=1, column=0, columnspan=3, sticky="ew", padx=12, pady=2)
+        ttk.Label(f1, text="Громкость:").pack(side="left")
+        self.au_volume = tk.DoubleVar(value=1.0)
+        ttk.Scale(f1, from_=0.0, to=5.0, variable=self.au_volume, orient="horizontal", length=160,
+                  command=lambda v: self.au_vval.configure(text=f"{float(v):.1f}x")).pack(side="left", padx=6)
+        self.au_vval = ttk.Label(f1, text="1.0x", width=5)
+        self.au_vval.pack(side="left")
+        ttk.Label(f1, text="0=тихо  1=исходная  2=в 2 раза громче", font=("Segoe UI", 8)).pack(side="left", padx=6)
+
+        # Фейды
+        f2 = ttk.Frame(tab)
+        f2.grid(row=2, column=0, columnspan=3, sticky="ew", padx=12, pady=2)
+        ttk.Label(f2, text="Fade in (сек):").pack(side="left")
+        self.au_fadein = tk.StringVar(value="0")
+        ttk.Entry(f2, textvariable=self.au_fadein, width=6).pack(side="left", padx=6)
+        ttk.Label(f2, text="Fade out (сек):").pack(side="left", padx=(16, 0))
+        self.au_fadeout = tk.StringVar(value="0")
+        ttk.Entry(f2, textvariable=self.au_fadeout, width=6).pack(side="left", padx=6)
+
+        # Скорость
+        f3 = ttk.Frame(tab)
+        f3.grid(row=3, column=0, columnspan=3, sticky="ew", padx=12, pady=2)
+        ttk.Label(f3, text="Скорость:").pack(side="left")
+        self.au_speed = tk.DoubleVar(value=1.0)
+        ttk.Scale(f3, from_=0.5, to=2.0, variable=self.au_speed, orient="horizontal", length=160,
+                  command=lambda v: self.au_sval.configure(text=f"{float(v):.2f}x")).pack(side="left", padx=6)
+        self.au_sval = ttk.Label(f3, text="1.00x", width=6)
+        self.au_sval.pack(side="left")
+        ttk.Label(f3, text="0.5=замедлить  2.0=ускорить", font=("Segoe UI", 8)).pack(side="left", padx=6)
+
+        # Чекбоксы
+        f4 = ttk.Frame(tab)
+        f4.grid(row=4, column=0, columnspan=3, sticky="w", padx=12, pady=2)
+        self.au_normalize = tk.BooleanVar(value=False)
+        ttk.Checkbutton(f4, text="Нормализовать громкость (loudnorm)", variable=self.au_normalize).pack(side="left")
+        self.au_mute = tk.BooleanVar(value=False)
+        ttk.Checkbutton(f4, text="Убрать звук (mute)", variable=self.au_mute).pack(side="left", padx=(16, 0))
+
+        # Шумоподавление
+        f5 = ttk.Frame(tab)
+        f5.grid(row=5, column=0, columnspan=3, sticky="w", padx=12, pady=2)
+        ttk.Label(f5, text="Шумоподавление:").pack(side="left")
+        self.au_denoise = tk.StringVar(value="off")
+        ttk.Combobox(f5, textvariable=self.au_denoise,
+                     values=["off", "light", "medium", "strong"],
+                     state="readonly", width=10).pack(side="left", padx=6)
+        ttk.Label(f5, text="(afftdn)", font=("Segoe UI", 8)).pack(side="left")
+
+        # Эквалайзер 9 полос
+        eq_frame = ttk.LabelFrame(tab, text="Эквалайзер (dB)", padding=6)
+        eq_frame.grid(row=6, column=0, columnspan=3, sticky="ew", padx=12, pady=(6, 2))
+        self.au_eq = []
+        freqs = ["63", "125", "250", "500", "1k", "2k", "4k", "8k", "16k"]
+        for i, label in enumerate(freqs):
+            col = i
+            var = tk.IntVar(value=0)
+            self.au_eq.append(var)
+            ttk.Label(eq_frame, text=label, font=("Segoe UI", 8)).grid(
+                row=0, column=col, padx=1)
+            val_label = ttk.Label(eq_frame, text="0", font=("Segoe UI", 8), width=3)
+            val_label.grid(row=2, column=col, padx=1)
+            scale = ttk.Scale(
+                eq_frame, from_=-20, to=20, variable=var,
+                orient="vertical", length=80,
+                command=lambda v, vl=val_label: vl.configure(
+                    text=f"{int(float(v)):+d}")
+            )
+            scale.grid(row=1, column=col, padx=1, pady=(2, 0))
+        eq_frame.columnconfigure(tuple(range(9)), weight=1)
+
+        # Компрессор
+        f6 = ttk.Frame(tab)
+        f6.grid(row=7, column=0, columnspan=3, sticky="w", padx=12, pady=2)
+        self.au_compressor = tk.BooleanVar(value=False)
+        ttk.Checkbutton(f6, text="Компрессор (сглаживание пиков, выравнивание громкости)",
+                        variable=self.au_compressor).pack(side="left")
+
+        ttk.Label(tab, text="Обработка применяется к аудиодорожке. Видео не перекодируется.",
+                  font=("Segoe UI", 8)).grid(row=8, column=0, columnspan=3, sticky="w", padx=12, pady=(4, 8))
+
+        bf = ttk.Frame(tab)
+        bf.grid(row=9, column=0, columnspan=3, pady=6, padx=12, sticky="w")
+        ttk.Button(bf, text="Применить", command=self._run_audio).pack(side="left")
+        ttk.Button(bf, text="Извлечь аудио (MP3)", command=self._run_extract_audio_tab).pack(side="left", padx=8)
+        ttk.Button(bf, text="Отмена", command=lambda: setattr(self, "cancel_flag", True)).pack(side="left", padx=8)
+
+    def _run_audio(self):
+        path = self.au_file.get().strip()
+        if not os.path.isfile(path): messagebox.showwarning("Файл", "Выберите видеофайл"); return
+        before = os.path.getsize(path)
+        fi = float(self.au_fadein.get() or 0)
+        fo = float(self.au_fadeout.get() or 0)
+
+        def target():
+            try:
+                out, c = process_audio(
+                    path,
+                    volume=self.au_volume.get() if self.au_volume.get() != 1.0 else None,
+                    fade_in=fi if fi > 0 else None,
+                    fade_out=fo if fo > 0 else None,
+                    normalize=self.au_normalize.get(),
+                    denoise=self.au_denoise.get(),
+                    speed=self.au_speed.get() if self.au_speed.get() != 1.0 else None,
+                    mute=self.au_mute.get(),
+                    eq=[v.get() for v in self.au_eq],
+                    compressor=self.au_compressor.get(),
+                    progress_callback=self._progress, cancel_check=self._check_cancel,
+                )
+                if c: self.root.after(0, lambda: self.status_var.set("Отменено")); return
+                self._done(before, os.path.getsize(out), out)
+            except Exception as ex: self._error(str(ex))
+        self._run_in_thread(target)
+
+    def _run_extract_audio_tab(self):
+        path = self.au_file.get().strip()
+        if not os.path.isfile(path): messagebox.showwarning("Файл", "Выберите видеофайл"); return
+        before = os.path.getsize(path)
+        def target():
+            try:
+                out, c = extract_audio(path)
+                if c: self.root.after(0, lambda: self.status_var.set("Отменено")); return
+                self._done(before, os.path.getsize(out), out)
+            except Exception as ex: self._error(str(ex))
+        self._run_in_thread(target)
+
+    # ==================================================================
+    # Tab 10: Стабилизация
+    # ==================================================================
+
+    def _tab_stabilize(self):
+        tab = ttk.Frame(self.notebook)
+        self.notebook.add(tab, text="Стаб.")
+        tab.columnconfigure(0, weight=1)
+
+        self.st_file = self._drop_entry(tab, 0, label="Видео:")
+
+        f = ttk.Frame(tab)
+        f.grid(row=1, column=0, columnspan=3, sticky="ew", padx=12, pady=4)
+        ttk.Label(f, text="Сглаживание:").pack(side="left")
+        self.st_smooth = tk.IntVar(value=10)
+        ttk.Scale(f, from_=1, to=30, variable=self.st_smooth, orient="horizontal", length=200,
+                  command=lambda v: self.st_sval.configure(text=str(int(float(v))))).pack(side="left", padx=6)
+        self.st_sval = ttk.Label(f, text="10", width=3)
+        self.st_sval.pack(side="left")
+        ttk.Label(f, text="1=минимально  10=стандарт  30=максимально (больше кропа)",
+                  font=("Segoe UI", 8)).pack(side="left", padx=6)
+
+        ttk.Label(tab,
+                  text="2-pass стабилизация (vidstab). Убирает дрожание камеры.\n"
+                  "Работает только на CPU. Длинное видео — долго.\n"
+                  "Чем сильнее сглаживание, тем больше кадр обрезается по краям.",
+                  font=("Segoe UI", 8), foreground="#cc6600").grid(
+            row=2, column=0, columnspan=3, sticky="w", padx=12, pady=(4, 10))
+
+        bf = ttk.Frame(tab)
+        bf.grid(row=3, column=0, columnspan=3, pady=6, padx=12, sticky="w")
+        ttk.Button(bf, text="Стабилизировать", command=self._run_stabilize).pack(side="left")
+        ttk.Button(bf, text="Отмена",
+                   command=lambda: setattr(self, "cancel_flag", True)).pack(side="left", padx=8)
+
+    def _run_stabilize(self):
+        path = self.st_file.get().strip()
+        if not os.path.isfile(path): messagebox.showwarning("Файл", "Выберите видеофайл"); return
+        before = os.path.getsize(path)
+
+        def target():
+            try:
+                out, c = stabilize(path, smoothing=self.st_smooth.get(),
+                                   progress_callback=self._progress,
+                                   cancel_check=self._check_cancel)
+                if c: self.root.after(0, lambda: self.status_var.set("Отменено")); return
+                self._done(before, os.path.getsize(out), out)
+            except Exception as ex: self._error(str(ex))
+        self._run_in_thread(target)
+
+    # ==================================================================
+    # Tab 11: Геометрия (поворот, реверс, масштаб)
+    # ==================================================================
+
+    def _tab_geometry(self):
+        tab = ttk.Frame(self.notebook)
+        self.notebook.add(tab, text="Геометрия")
+        tab.columnconfigure(0, weight=1)
+
+        self.geo_file = self._drop_entry(tab, 0, label="Видео:")
+
+        # --- Поворот ---
+        rot = ttk.LabelFrame(tab, text="Поворот", padding=6)
+        rot.grid(row=1, column=0, columnspan=3, sticky="ew", padx=12, pady=(6, 2))
+        self.geo_rot = tk.IntVar(value=0)
+        for v, t in [(0, "0°"), (90, "90° ↻"), (180, "180°"), (270, "90° ↺")]:
+            ttk.Radiobutton(rot, text=t, variable=self.geo_rot, value=v).pack(side="left", padx=4)
+
+        # --- Отражение ---
+        fl = ttk.LabelFrame(tab, text="Отражение", padding=6)
+        fl.grid(row=2, column=0, columnspan=3, sticky="ew", padx=12, pady=2)
+        self.geo_flip = tk.StringVar(value="none")
+        for v, t in [("none", "Нет"), ("horizontal", "↔ Горизонтально"), ("vertical", "↕ Вертикально"), ("both", "↔↕ Оба")]:
+            ttk.Radiobutton(fl, text=t, variable=self.geo_flip, value=v).pack(side="left", padx=4)
+
+        # --- Реверс ---
+        rv = ttk.LabelFrame(tab, text="Реверс", padding=6)
+        rv.grid(row=3, column=0, columnspan=3, sticky="ew", padx=12, pady=2)
+        self.geo_reverse = tk.BooleanVar(value=False)
+        ttk.Checkbutton(rv, text="Видео задом наперёд",
+                        variable=self.geo_reverse).pack(side="left")
+        ttk.Label(rv, text="(требует полного перекодирования, только CPU)",
+                  font=("Segoe UI", 8), foreground="#cc6600").pack(side="left", padx=6)
+
+        # --- Масштаб ---
+        sc = ttk.LabelFrame(tab, text="Масштаб (разрешение)", padding=6)
+        sc.grid(row=4, column=0, columnspan=3, sticky="ew", padx=12, pady=2)
+        self.geo_scale_mode = tk.StringVar(value="none")
+        ttk.Radiobutton(sc, text="Без изменений", variable=self.geo_scale_mode,
+                        value="none", command=self._geo_scale_toggle).pack(side="left")
+        ttk.Radiobutton(sc, text="Масштаб %", variable=self.geo_scale_mode,
+                        value="percent", command=self._geo_scale_toggle).pack(side="left", padx=4)
+        self.geo_scale_pct = tk.StringVar(value="50")
+        self.geo_pct_entry = ttk.Entry(sc, textvariable=self.geo_scale_pct, width=6)
+        self.geo_pct_entry.pack(side="left", padx=4)
+        ttk.Label(sc, text="%", font=("Segoe UI", 8)).pack(side="left")
+        ttk.Radiobutton(sc, text="Ширина:", variable=self.geo_scale_mode,
+                        value="width", command=self._geo_scale_toggle).pack(side="left", padx=(12, 0))
+        self.geo_width = tk.StringVar(value="1280")
+        self.geo_w_entry = ttk.Entry(sc, textvariable=self.geo_width, width=6)
+        self.geo_w_entry.pack(side="left", padx=4)
+        ttk.Radiobutton(sc, text="Высота:", variable=self.geo_scale_mode,
+                        value="height", command=self._geo_scale_toggle).pack(side="left", padx=(12, 0))
+        self.geo_height = tk.StringVar(value="720")
+        self.geo_h_entry = ttk.Entry(sc, textvariable=self.geo_height, width=6)
+        self.geo_h_entry.pack(side="left", padx=4)
+        self._geo_scale_toggle()
+
+        ttk.Label(tab, text="Если выбрано несколько операций, они применяются последовательно: реверс → поворот → отражение → масштаб.\n"
+                  "Все операции (кроме реверса) используют GPU где возможно.",
+                  font=("Segoe UI", 8), foreground="#888").grid(
+            row=5, column=0, columnspan=3, sticky="w", padx=12, pady=(6, 10))
+
+        bf = ttk.Frame(tab)
+        bf.grid(row=6, column=0, columnspan=3, pady=6, padx=12, sticky="w")
+        ttk.Button(bf, text="Применить", command=self._run_geometry).pack(side="left")
+        ttk.Button(bf, text="Отмена",
+                   command=lambda: setattr(self, "cancel_flag", True)).pack(side="left", padx=8)
+
+    def _geo_scale_toggle(self):
+        mode = self.geo_scale_mode.get()
+        if mode == "percent":
+            self.geo_pct_entry.configure(state="normal")
+            self.geo_w_entry.configure(state="disabled")
+            self.geo_h_entry.configure(state="disabled")
+        elif mode == "width":
+            self.geo_w_entry.configure(state="normal")
+            self.geo_pct_entry.configure(state="disabled")
+            self.geo_h_entry.configure(state="disabled")
+        elif mode == "height":
+            self.geo_h_entry.configure(state="normal")
+            self.geo_pct_entry.configure(state="disabled")
+            self.geo_w_entry.configure(state="disabled")
+        else:
+            for e in (self.geo_pct_entry, self.geo_w_entry, self.geo_h_entry):
+                e.configure(state="disabled")
+
+    def _run_geometry(self):
+        path = self.geo_file.get().strip()
+        if not os.path.isfile(path): messagebox.showwarning("Файл", "Выберите видеофайл"); return
+        before = os.path.getsize(path)
+        angle = self.geo_rot.get()
+        flip_dir = self.geo_flip.get()
+        do_reverse = self.geo_reverse.get()
+        scale_mode = self.geo_scale_mode.get()
+
+        # Собираем последовательность операций
+        def target():
+            current_path = path
+            current_name = path
+            try:
+                # 1. Реверс (первым, т.к. он самый тяжёлый)
+                if do_reverse:
+                    out, c = reverse(current_path, progress_callback=self._progress,
+                                     cancel_check=self._check_cancel)
+                    if c: self.root.after(0, lambda: self.status_var.set("Отменено")); return
+                    current_path = out
+
+                # 2. Поворот
+                if angle != 0:
+                    base, ext = os.path.splitext(current_path)
+                    out_path = f"{base}_rot{ext or '.mp4'}"
+                    out, c = rotate(current_path, output_path=out_path, angle=angle,
+                                    progress_callback=self._progress,
+                                    cancel_check=self._check_cancel)
+                    if c: self.root.after(0, lambda: self.status_var.set("Отменено")); return
+                    current_path = out
+
+                # 3. Отражение
+                if flip_dir != "none":
+                    base, ext = os.path.splitext(current_path)
+                    out_path = f"{base}_flip{ext or '.mp4'}"
+                    out, c = flip(current_path, output_path=out_path, direction=flip_dir,
+                                  progress_callback=self._progress,
+                                  cancel_check=self._check_cancel)
+                    if c: self.root.after(0, lambda: self.status_var.set("Отменено")); return
+                    current_path = out
+
+                # 4. Масштаб
+                if scale_mode != "none":
+                    base, ext = os.path.splitext(current_path)
+                    out_path = f"{base}_scaled{ext or '.mp4'}"
+                    kw = {}
+                    if scale_mode == "percent":
+                        kw["scale"] = float(self.geo_scale_pct.get()) / 100
+                    elif scale_mode == "width":
+                        kw["width"] = int(self.geo_width.get())
+                    elif scale_mode == "height":
+                        kw["height"] = int(self.geo_height.get())
+                    out, c = resize(current_path, output_path=out_path,
+                                    progress_callback=self._progress,
+                                    cancel_check=self._check_cancel, **kw)
+                    if c: self.root.after(0, lambda: self.status_var.set("Отменено")); return
+                    current_path = out
+
+                self._done(before, os.path.getsize(current_path), current_path)
+            except Exception as ex: self._error(str(ex))
+        self._run_in_thread(target)
+
+    # ==================================================================
+    # Tab 12: Очередь задач
+    # ==================================================================
+
+    def _tab_queue(self):
+        tab = ttk.Frame(self.notebook)
+        self.notebook.add(tab, text="Очередь")
+        tab.columnconfigure(0, weight=1)
+
+        # Список задач
+        ttk.Label(tab, text="Задачи (перетащите файлы для быстрого добавления):").grid(
+            row=0, column=0, sticky="w", padx=12, pady=(8, 2))
+
+        self.q_list = tk.Text(tab, height=10, width=70, font=("Consolas", 9))
+        self.q_list.grid(row=1, column=0, columnspan=3, sticky="nsew", padx=12, pady=2)
+        tab.rowconfigure(1, weight=1)
+
+        # Хранилище задач: [(label, file, op, kwargs), ...]
+        self.q_tasks = []
+
+        # Кнопки управления списком
+        f1 = ttk.Frame(tab)
+        f1.grid(row=2, column=0, columnspan=3, sticky="w", padx=12, pady=2)
+        ttk.Button(f1, text="+ Сжатие", command=lambda: self._q_add("compress")).pack(side="left", padx=1)
+        ttk.Button(f1, text="+ Обрезка", command=lambda: self._q_add("trim")).pack(side="left", padx=1)
+        ttk.Button(f1, text="+ Фильтры", command=lambda: self._q_add("filters")).pack(side="left", padx=1)
+        ttk.Button(f1, text="+ FPS", command=lambda: self._q_add("convert")).pack(side="left", padx=1)
+        ttk.Button(f1, text="+ Аудио", command=lambda: self._q_add("audio")).pack(side="left", padx=1)
+        ttk.Button(f1, text="+ Реверс", command=lambda: self._q_add("reverse")).pack(side="left", padx=1)
+        ttk.Button(f1, text="Удалить", command=self._q_remove).pack(side="left", padx=(12, 0))
+        ttk.Button(f1, text="Очистить всё", command=self._q_clear).pack(side="left", padx=4)
+
+        # Drag-drop на весь список
+        self.q_list.drop_target_register(DND_FILES)
+        self.q_list.dnd_bind("<<Drop>>", self._q_drop)
+
+        # Кнопки выполнения
+        f2 = ttk.Frame(tab)
+        f2.grid(row=3, column=0, columnspan=3, sticky="w", padx=12, pady=6)
+        ttk.Button(f2, text="Выполнить все задачи", command=self._q_run_all).pack(side="left")
+        ttk.Button(f2, text="Отмена",
+                   command=lambda: setattr(self, "cancel_flag", True)).pack(side="left", padx=8)
+
+    def _q_drop(self, event):
+        """Drag&drop файлов в очередь — добавляет как задачи сжатия."""
+        data = event.data.strip()
+        paths = []
+        for p in data.split():
+            p = p.strip()
+            if p.startswith("{") and p.endswith("}"):
+                p = p[1:-1]
+            if os.path.isfile(p):
+                paths.append(p)
+        for p in paths:
+            self.q_tasks.append((f"Сжатие {os.path.basename(p)}", p, "compress", {"preset": "balanced"}))
+        self._q_refresh()
+
+    def _q_add(self, op):
+        path = filedialog.askopenfilename(
+            title=f"Выберите файл для: {op}",
+            filetypes=[("Видео", "*.mp4 *.mov *.avi *.mkv *.webm *.m4v"), ("Все", "*.*")],
+        )
+        if not path:
+            return
+
+        name = os.path.basename(path)
+
+        if op == "compress":
+            self.q_tasks.append((f"Сжатие {name}", path, "compress", {"preset": "balanced"}))
+        elif op == "trim":
+            self.q_tasks.append((f"Обрезка {name}", path, "trim", {"start": 0, "end": None}))
+        elif op == "filters":
+            self.q_tasks.append((f"Фильтры {name}", path, "filters",
+                                 {"denoise": "light", "sharpen": "off"}))
+        elif op == "convert":
+            self.q_tasks.append((f"FPS {name}", path, "convert", {"target_fps": 60}))
+        elif op == "audio":
+            self.q_tasks.append((f"Аудио {name}", path, "audio",
+                                 {"volume": 1.5, "normalize": True}))
+        elif op == "reverse":
+            self.q_tasks.append((f"Реверс {name}", path, "reverse", {}))
+        self._q_refresh()
+
+    def _q_remove(self):
+        sel = self.q_list.tag_ranges("sel")
+        if sel:
+            line = int(self.q_list.index(sel[0]).split(".")[0])
+            if 1 <= line <= len(self.q_tasks):
+                del self.q_tasks[line - 1]
+                self._q_refresh()
+
+    def _q_clear(self):
+        self.q_tasks.clear()
+        self._q_refresh()
+
+    def _q_refresh(self):
+        self.q_list.configure(state="normal")
+        self.q_list.delete("1.0", "end")
+        for i, (label, file, op, kw) in enumerate(self.q_tasks, 1):
+            kw_str = ", ".join(f"{k}={v}" for k, v in kw.items() if v is not None)
+            self.q_list.insert("end", f"{i}. {label}  [{kw_str}]\n")
+        self.q_list.configure(state="disabled")
+
+    def _q_run_all(self):
+        if not self.q_tasks:
+            messagebox.showwarning("Очередь", "Добавьте задачи"); return
+        total = len(self.q_tasks)
+        self.q_list.configure(state="normal")
+        self.q_list.delete("1.0", "end")
+        self.q_list.insert("end", f"Запуск {total} задач...\n\n")
+        self.q_list.configure(state="disabled")
+
+        def target():
+            done = 0
+            for i, (label, file, op, kw) in enumerate(self.q_tasks):
+                if self.cancel_flag: break
+                self.root.after(0, lambda l=label:
+                    (self.q_list.configure(state="normal"),
+                     self.q_list.insert("end", f"[{i+1}/{total}] {l}...\n"),
+                     self.q_list.see("end"),
+                     self.q_list.configure(state="disabled")))
+
+                try:
+                    if op == "compress":
+                        out, c = compress(file, progress_callback=self._progress,
+                                          cancel_check=self._check_cancel, **kw)
+                    elif op == "trim":
+                        out, c = trim(file, progress_callback=self._progress,
+                                      cancel_check=self._check_cancel, **kw)
+                    elif op == "filters":
+                        out, c = apply_filters(file, progress_callback=self._progress,
+                                               cancel_check=self._check_cancel, **kw)
+                    elif op == "convert":
+                        out, c = change_fps(file, progress_callback=self._progress,
+                                            cancel_check=self._check_cancel, **kw)
+                    elif op == "audio":
+                        out, c = process_audio(file, progress_callback=self._progress,
+                                               cancel_check=self._check_cancel, **kw)
+                    elif op == "reverse":
+                        out, c = reverse(file, progress_callback=self._progress,
+                                         cancel_check=self._check_cancel)
+                    else:
+                        continue
+
+                    if c: break
+                    done += 1
+                    after = os.path.getsize(out)
+                    self.root.after(0, lambda a=after, o=out:
+                        (self.q_list.configure(state="normal"),
+                         self.q_list.insert("end", f"  ✓ {format_size(a)} → {os.path.basename(o)}\n"),
+                         self.q_list.see("end"),
+                         self.q_list.configure(state="disabled")))
+                except Exception as e:
+                    self.root.after(0, lambda e=e:
+                        (self.q_list.configure(state="normal"),
+                         self.q_list.insert("end", f"  ✗ ОШИБКА: {e}\n"),
+                         self.q_list.see("end"),
+                         self.q_list.configure(state="disabled")))
+
+            if self.cancel_flag:
+                self.root.after(0, lambda: self.status_var.set("Очередь: отменено"))
+            else:
+                self.root.after(0, lambda: self.progress.configure(value=100))
+                self.root.after(0, lambda: self.status_var.set(f"Очередь готова: {done}/{total}"))
+                self.root.after(0, lambda:
+                    (self.q_list.configure(state="normal"),
+                     self.q_list.insert("end", f"\n=== Готово: {done}/{total} ===\n"),
+                     self.q_list.see("end"),
+                     self.q_list.configure(state="disabled")))
+
+        self._run_in_thread(target)
+
+    # ==================================================================
+    # Tab 13: Субтитры
+    # ==================================================================
+
+    def _tab_subtitles(self):
+        tab = ttk.Frame(self.notebook)
+        self.notebook.add(tab, text="Субтитры")
+        tab.columnconfigure(0, weight=1)
+
+        self.sb_file = self._drop_entry(tab, 0, label="Видео:")
+
+        f = ttk.Frame(tab)
+        f.grid(row=1, column=0, columnspan=3, sticky="ew", padx=12, pady=4)
+        ttk.Label(f, text="Субтитры (.srt):").pack(side="left")
+        self.sb_srt = tk.StringVar()
+        ttk.Entry(f, textvariable=self.sb_srt).pack(side="left", fill="x", expand=True, padx=6)
+        ttk.Button(f, text="Обзор",
+                   command=lambda: self._pick_file(self.sb_srt, [("SRT", "*.srt"), ("Все", "*.*")])).pack(side="left")
+
+        f2 = ttk.Frame(tab)
+        f2.grid(row=2, column=0, columnspan=3, sticky="w", padx=12, pady=2)
+        ttk.Label(f2, text="Размер шрифта:").pack(side="left")
+        self.sb_size = tk.IntVar(value=24)
+        ttk.Scale(f2, from_=12, to=48, variable=self.sb_size, orient="horizontal", length=120,
+                  command=lambda v: self.sb_sz.configure(text=str(int(float(v))))).pack(side="left", padx=6)
+        self.sb_sz = ttk.Label(f2, text="24", width=3); self.sb_sz.pack(side="left")
+
+        ttk.Label(f2, text="Цвет:").pack(side="left", padx=(16, 0))
+        self.sb_color = tk.StringVar(value="white")
+        ttk.Combobox(f2, textvariable=self.sb_color,
+                     values=["white", "yellow", "green", "cyan", "red", "magenta"],
+                     state="readonly", width=10).pack(side="left", padx=6)
+
+        ttk.Label(tab, text="SRT субтитры будут вшиты в видео. Требует перекодирования.",
+                  font=("Segoe UI", 8)).grid(row=3, column=0, columnspan=3, sticky="w", padx=12, pady=(4, 8))
+
+        bf = ttk.Frame(tab); bf.grid(row=4, column=0, columnspan=3, pady=6, padx=12, sticky="w")
+        ttk.Button(bf, text="Вшить субтитры", command=self._run_subtitles).pack(side="left")
+        ttk.Button(bf, text="Отмена", command=lambda: setattr(self, "cancel_flag", True)).pack(side="left", padx=8)
+
+    def _run_subtitles(self):
+        path = self.sb_file.get().strip()
+        srt = self.sb_srt.get().strip()
+        if not os.path.isfile(path) or not os.path.isfile(srt):
+            messagebox.showwarning("Файлы", "Выберите видео и SRT файл"); return
+        before = os.path.getsize(path)
+
+        def target():
+            try:
+                out, c = burn_subtitles(path, srt, font_size=self.sb_size.get(),
+                                        font_color=self.sb_color.get(),
+                                        progress_callback=self._progress,
+                                        cancel_check=self._check_cancel)
+                if c: self.root.after(0, lambda: self.status_var.set("Отменено")); return
+                self._done(before, os.path.getsize(out), out)
+            except Exception as ex: self._error(str(ex))
+        self._run_in_thread(target)
+
+    # ==================================================================
+    # Tab 14: GIF & Кадры
+    # ==================================================================
+
+    def _tab_gif(self):
+        tab = ttk.Frame(self.notebook)
+        self.notebook.add(tab, text="GIF")
+        tab.columnconfigure(0, weight=1)
+
+        # --- Видео → GIF ---
+        g1 = ttk.LabelFrame(tab, text="Видео → GIF", padding=6)
+        g1.grid(row=0, column=0, columnspan=3, sticky="ew", padx=12, pady=(6, 2))
+        self.gf_file = self._drop_entry(g1, 0, colspan=3, label="Видео:", padx=6, pady=2)
+        f1 = ttk.Frame(g1); f1.grid(row=1, column=0, columnspan=3, sticky="w", padx=6, pady=2)
+        ttk.Label(f1, text="Начало (сек):").pack(side="left")
+        self.gf_start = tk.StringVar(value="0"); ttk.Entry(f1, textvariable=self.gf_start, width=6).pack(side="left", padx=6)
+        ttk.Label(f1, text="Длит. (сек):").pack(side="left", padx=(12, 0))
+        self.gf_dur = tk.StringVar(value="5"); ttk.Entry(f1, textvariable=self.gf_dur, width=6).pack(side="left", padx=6)
+        ttk.Label(f1, text="FPS:").pack(side="left", padx=(12, 0))
+        self.gf_fps = tk.StringVar(value="15")
+        ttk.Combobox(f1, textvariable=self.gf_fps, values=["8","10","12","15","20","24","30"],
+                     state="readonly", width=4).pack(side="left", padx=6)
+        ttk.Label(f1, text="Ширина:").pack(side="left", padx=(12, 0))
+        self.gf_w = tk.StringVar(value="480")
+        ttk.Entry(f1, textvariable=self.gf_w, width=5).pack(side="left", padx=6)
+        ttk.Button(f1, text="Создать GIF", command=self._run_video_to_gif).pack(side="right", padx=(12, 0))
+
+        # --- Изображение → Видео/GIF ---
+        g2 = ttk.LabelFrame(tab, text="Изображение → Видео", padding=6)
+        g2.grid(row=1, column=0, columnspan=3, sticky="ew", padx=12, pady=(6, 2))
+        self.gf_img = tk.StringVar()
+        f2 = ttk.Frame(g2); f2.grid(row=0, column=0, columnspan=3, sticky="ew", padx=6, pady=2)
+        ttk.Label(f2, text="Изобр.:").pack(side="left")
+        ttk.Entry(f2, textvariable=self.gf_img).pack(side="left", fill="x", expand=True, padx=6)
+        ttk.Button(f2, text="Обзор", command=lambda: self._pick_image(self.gf_img)).pack(side="left")
+        f3 = ttk.Frame(g2); f3.grid(row=1, column=0, columnspan=3, sticky="w", padx=6, pady=2)
+        ttk.Label(f3, text="Длит. (сек):").pack(side="left")
+        self.gf_imgdur = tk.StringVar(value="5"); ttk.Entry(f3, textvariable=self.gf_imgdur, width=6).pack(side="left", padx=6)
+        ttk.Button(f3, text="Создать видео", command=self._run_image_to_video).pack(side="right", padx=(20, 0))
+
+        # --- Скриншоты ---
+        g3 = ttk.LabelFrame(tab, text="Скриншоты (раскадровка)", padding=6)
+        g3.grid(row=2, column=0, columnspan=3, sticky="ew", padx=12, pady=(6, 2))
+        f4 = ttk.Frame(g3); f4.grid(row=0, column=0, columnspan=3, sticky="w", padx=6, pady=2)
+        ttk.Label(f4, text="Каждые (сек):").pack(side="left")
+        self.gf_iv = tk.StringVar(value="5"); ttk.Entry(f4, textvariable=self.gf_iv, width=6).pack(side="left", padx=6)
+        ttk.Label(f4, text="Ширина (0=исход):").pack(side="left", padx=(12, 0))
+        self.gf_iw = tk.StringVar(value="0"); ttk.Entry(f4, textvariable=self.gf_iw, width=6).pack(side="left", padx=6)
+        ttk.Button(f4, text="Извлечь кадры", command=self._run_extract_frames_tab).pack(side="right", padx=(20, 0))
+
+        ttk.Label(tab, text="GIF и скриншоты используют видео из поля «Видео → GIF».",
+                  font=("Segoe UI", 8)).grid(row=3, column=0, columnspan=3, sticky="w", padx=12, pady=(4, 8))
+
+    def _run_video_to_gif(self):
+        path = self.gf_file.get().strip()
+        if not os.path.isfile(path): messagebox.showwarning("Файл", "Выберите видео"); return
+        before = os.path.getsize(path)
+        s = float(self.gf_start.get() or 0)
+        d = float(self.gf_dur.get() or 5)
+        fps = int(self.gf_fps.get())
+        w = int(self.gf_w.get())
+
+        def target():
+            try:
+                out, c = video_to_gif(path, start_sec=s if s > 0 else None,
+                                      duration_sec=d, fps=fps, width=w,
+                                      progress_callback=self._progress,
+                                      cancel_check=self._check_cancel)
+                if c: self.root.after(0, lambda: self.status_var.set("Отменено")); return
+                self._done(before, os.path.getsize(out), out)
+            except Exception as ex: self._error(str(ex))
+        self._run_in_thread(target)
+
+    def _run_image_to_video(self):
+        path = self.gf_img.get().strip()
+        if not os.path.isfile(path): messagebox.showwarning("Файл", "Выберите изображение"); return
+        before = os.path.getsize(path)
+        dur = float(self.gf_imgdur.get() or 5)
+
+        def target():
+            try:
+                out, c = image_to_video(path, duration_sec=dur, progress_callback=self._progress,
+                                        cancel_check=self._check_cancel)
+                if c: self.root.after(0, lambda: self.status_var.set("Отменено")); return
+                self._done(before, os.path.getsize(out), out)
+            except Exception as ex: self._error(str(ex))
+        self._run_in_thread(target)
+
+    def _run_extract_frames_tab(self):
+        path = self.gf_file.get().strip()
+        if not os.path.isfile(path): messagebox.showwarning("Файл", "Выберите видео"); return
+        interval = float(self.gf_iv.get() or 5)
+        w = int(self.gf_iw.get() or 0)
+
+        def target():
+            try:
+                out_dir, files, c = extract_frames(path, interval=interval,
+                                                    width=w if w > 0 else None,
+                                                    progress_callback=self._progress,
+                                                    cancel_check=self._check_cancel)
+                if c: self.root.after(0, lambda: self.status_var.set("Отменено")); return
+                self.root.after(0, lambda: self.progress.configure(value=100))
+                self.root.after(0, lambda: self.status_var.set(f"Извлечено {len(files)} кадров"))
+                self.root.after(0, lambda: self.result_var.set(f"Папка: {out_dir}"))
+                import subprocess; subprocess.Popen(["explorer", os.path.abspath(out_dir)])
+            except Exception as ex: self._error(str(ex))
+        self._run_in_thread(target)
+
+    # ==================================================================
+    # Tab 15: Хромакей
+    # ==================================================================
+
+    def _tab_chroma(self):
+        tab = ttk.Frame(self.notebook)
+        self.notebook.add(tab, text="Хромакей")
+        tab.columnconfigure(0, weight=1)
+
+        self.ch_file = self._drop_entry(tab, 0, label="Видео:")
+
+        f1 = ttk.Frame(tab)
+        f1.grid(row=1, column=0, columnspan=3, sticky="w", padx=12, pady=4)
+        ttk.Label(f1, text="Цвет фона:").pack(side="left")
+        self.ch_color = tk.StringVar(value="0x00FF00")
+        ttk.Combobox(f1, textvariable=self.ch_color,
+                     values=["0x00FF00", "0x0000FF", "0xFF0000", "0x00FFFF", "0xFF00FF"],
+                     state="readonly", width=12).pack(side="left", padx=6)
+        ttk.Label(f1, text="Порог:").pack(side="left", padx=(16, 0))
+        self.ch_sim = tk.DoubleVar(value=0.3)
+        ttk.Scale(f1, from_=0.01, to=1.0, variable=self.ch_sim, orient="horizontal", length=100,
+                  command=lambda v: self.ch_simval.configure(text=f"{float(v):.2f}")).pack(side="left", padx=6)
+        self.ch_simval = ttk.Label(f1, text="0.30", width=5); self.ch_simval.pack(side="left")
+        ttk.Label(f1, text="Сглаж.:").pack(side="left", padx=(16, 0))
+        self.ch_blend = tk.DoubleVar(value=0.1)
+        ttk.Scale(f1, from_=0.0, to=0.5, variable=self.ch_blend, orient="horizontal", length=100,
+                  command=lambda v: self.ch_bval.configure(text=f"{float(v):.2f}")).pack(side="left", padx=6)
+        self.ch_bval = ttk.Label(f1, text="0.10", width=5); self.ch_bval.pack(side="left")
+
+        # Замена фона
+        bg_frame = ttk.LabelFrame(tab, text="Замена фона на изображение/видео (опционально)", padding=6)
+        bg_frame.grid(row=2, column=0, columnspan=3, sticky="ew", padx=12, pady=6)
+        ttk.Label(bg_frame, text="Фон:").grid(row=0, column=0, sticky="w")
+        self.ch_bg = tk.StringVar()
+        ttk.Entry(bg_frame, textvariable=self.ch_bg).grid(row=0, column=1, sticky="ew", padx=6)
+        ttk.Button(bg_frame, text="Обзор",
+                   command=lambda: self._pick_image(self.ch_bg)).grid(row=0, column=2)
+        bg_frame.columnconfigure(1, weight=1)
+
+        ttk.Label(tab, text="Удаление/замена цветного фона (зелёный экран). Требует перекодирования.",
+                  font=("Segoe UI", 8)).grid(row=3, column=0, columnspan=3, sticky="w", padx=12, pady=(4, 8))
+
+        bf = ttk.Frame(tab); bf.grid(row=4, column=0, columnspan=3, pady=6, padx=12, sticky="w")
+        ttk.Button(bf, text="Убрать фон", command=self._run_chroma).pack(side="left")
+        ttk.Button(bf, text="Заменить фон", command=self._run_chroma_replace).pack(side="left", padx=8)
+        ttk.Button(bf, text="Отмена", command=lambda: setattr(self, "cancel_flag", True)).pack(side="left", padx=8)
+
+    def _run_chroma(self):
+        path = self.ch_file.get().strip()
+        if not os.path.isfile(path): messagebox.showwarning("Файл", "Выберите видео"); return
+        before = os.path.getsize(path)
+
+        def target():
+            try:
+                out, c = chromakey(path, color=self.ch_color.get(),
+                                   similarity=self.ch_sim.get(), blend=self.ch_blend.get(),
+                                   progress_callback=self._progress,
+                                   cancel_check=self._check_cancel)
+                if c: self.root.after(0, lambda: self.status_var.set("Отменено")); return
+                self._done(before, os.path.getsize(out), out)
+            except Exception as ex: self._error(str(ex))
+        self._run_in_thread(target)
+
+    def _run_chroma_replace(self):
+        path = self.ch_file.get().strip()
+        bg = self.ch_bg.get().strip()
+        if not os.path.isfile(path): messagebox.showwarning("Файл", "Выберите видео"); return
+        if not os.path.isfile(bg): messagebox.showwarning("Фон", "Выберите файл фона"); return
+        before = os.path.getsize(path)
+
+        def target():
+            try:
+                out, c = chromakey_replace(path, bg, color=self.ch_color.get(),
+                                           similarity=self.ch_sim.get(), blend=self.ch_blend.get(),
+                                           progress_callback=self._progress,
+                                           cancel_check=self._check_cancel)
+                if c: self.root.after(0, lambda: self.status_var.set("Отменено")); return
+                self._done(before, os.path.getsize(out), out)
+            except Exception as ex: self._error(str(ex))
+        self._run_in_thread(target)
+
+    # ==================================================================
+    # Tab 16: Улучшение (FPS → Фильтры → Сжатие)
+    # ==================================================================
+
+    def _tab_enhance(self):
+        tab = ttk.Frame(self.notebook)
+        self.notebook.add(tab, text="Улучшение")
+        tab.columnconfigure(0, weight=1)
+
+        self.en_file = self._drop_entry(tab, 0, label="Видео:")
+
+        # Этап 1: FPS
+        fps_frame = ttk.LabelFrame(tab, text="1. Плавность (FPS)", padding=6)
+        fps_frame.grid(row=1, column=0, columnspan=3, sticky="ew", padx=12, pady=(6, 2))
+
+        self.en_fps_mode = tk.StringVar(value="auto")
+        ttk.Radiobutton(fps_frame, text="Без изменений", variable=self.en_fps_mode,
+                        value="off", command=self._en_fps_toggle).pack(side="left")
+        ttk.Radiobutton(fps_frame, text="×2 (авто)", variable=self.en_fps_mode,
+                        value="auto", command=self._en_fps_toggle).pack(side="left", padx=6)
+        ttk.Radiobutton(fps_frame, text="Ручной FPS:", variable=self.en_fps_mode,
+                        value="custom", command=self._en_fps_toggle).pack(side="left", padx=6)
+        self.en_custom_fps = tk.StringVar(value="60")
+        self.en_fps_entry = ttk.Entry(fps_frame, textvariable=self.en_custom_fps, width=6)
+        self.en_fps_entry.pack(side="left", padx=4)
+        self._en_fps_label = ttk.Label(fps_frame, text="", font=("Segoe UI", 8), foreground="#888")
+        self._en_fps_label.pack(side="left", padx=6)
+        self._en_fps_toggle()
+
+        ttk.Label(fps_frame, text="×2: 30→60, 60→120. Интерполяция CPU, медленно.",
+                  font=("Segoe UI", 8), foreground="#cc6600").pack(side="left", padx=(16, 0))
+
+        # Этап 2: Фильтры
+        fl_frame = ttk.LabelFrame(tab, text="2. Чёткость (фильтры)", padding=6)
+        fl_frame.grid(row=2, column=0, columnspan=3, sticky="ew", padx=12, pady=(6, 2))
+
+        ttk.Label(fl_frame, text="Denoise:").pack(side="left")
+        self.en_dn = tk.StringVar(value="light")
+        ttk.Combobox(fl_frame, textvariable=self.en_dn,
+                     values=["off", "light", "medium", "strong"],
+                     state="readonly", width=10).pack(side="left", padx=6)
+
+        ttk.Label(fl_frame, text="Sharpen:").pack(side="left", padx=(16, 0))
+        self.en_sh = tk.StringVar(value="light")
+        ttk.Combobox(fl_frame, textvariable=self.en_sh,
+                     values=["off", "light", "medium", "strong"],
+                     state="readonly", width=10).pack(side="left", padx=6)
+
+        ttk.Label(fl_frame, text="(применяются ПЕРЕД сжатием — улучшает качество и уменьшает размер)",
+                  font=("Segoe UI", 8), foreground="#888").pack(side="left", padx=(16, 0))
+
+        # Этап 3: Сжатие
+        cmp_frame = ttk.LabelFrame(tab, text="3. Сжатие (последний этап)", padding=6)
+        cmp_frame.grid(row=3, column=0, columnspan=3, sticky="ew", padx=12, pady=(6, 2))
+
+        ttk.Label(cmp_frame, text="Качество:").pack(side="left")
+        self.en_preset = tk.StringVar(value="balanced")
+        ttk.Combobox(cmp_frame, textvariable=self.en_preset,
+                     values=list(PRESET_LABELS.keys()), state="readonly", width=14).pack(side="left", padx=6)
+        ttk.Label(cmp_frame, text="(сжатие ПОСЛЕ фильтров — битрейт тратится на полезное, а не на шум)",
+                  font=("Segoe UI", 8), foreground="#1a7a1a").pack(side="left", padx=(6, 0))
+
+        ttk.Label(tab, text="Порядок: FPS → Denoise/Sharpen → Сжатие. Каждый этап зависит от предыдущего.",
+                  font=("Segoe UI", 8)).grid(row=4, column=0, columnspan=3, sticky="w", padx=12, pady=(4, 10))
+
+        bf = ttk.Frame(tab)
+        bf.grid(row=5, column=0, columnspan=3, pady=6, padx=12, sticky="w")
+        ttk.Button(bf, text="Улучшить", command=self._run_enhance).pack(side="left")
+        ttk.Button(bf, text="Отмена",
+                   command=lambda: setattr(self, "cancel_flag", True)).pack(side="left", padx=8)
+
+    def _en_fps_toggle(self):
+        mode = self.en_fps_mode.get()
+        if mode == "custom":
+            self.en_fps_entry.configure(state="normal")
+        else:
+            self.en_fps_entry.configure(state="disabled")
+
+        if mode == "auto":
+            path = self.en_file.get()
+            if path and os.path.isfile(path):
+                info = get_info(path)
+                src = int(float(info.get("fps", 30)))
+                tgt = src * 2
+                self._en_fps_label.configure(text=f"({src}→{tgt} fps)")
+            else:
+                self._en_fps_label.configure(text="")
+        else:
+            self._en_fps_label.configure(text="")
+
+    def _run_enhance(self):
+        path = self.en_file.get().strip()
+        if not os.path.isfile(path): messagebox.showwarning("Файл", "Выберите видеофайл"); return
+        before = os.path.getsize(path)
+
+        fps_mode = self.en_fps_mode.get()
+        custom_fps = int(self.en_custom_fps.get()) if fps_mode == "custom" else None
+
+        def target():
+            try:
+                out, c = enhance(
+                    path,
+                    fps_mode=fps_mode,
+                    custom_fps=custom_fps,
+                    denoise=self.en_dn.get(),
+                    sharpen=self.en_sh.get(),
+                    compress_preset=self.en_preset.get(),
+                    progress_callback=self._progress,
+                    cancel_check=self._check_cancel,
+                )
+                if c: self.root.after(0, lambda: self.status_var.set("Отменено")); return
+                self._done(before, os.path.getsize(out), out)
+            except Exception as ex: self._error(str(ex))
+        self._run_in_thread(target)
+
+
+def main():
+    root = TkinterDnD.Tk()
+    App(root)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()
