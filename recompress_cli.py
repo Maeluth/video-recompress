@@ -1,0 +1,340 @@
+"""
+Video Toolkit CLI — качественная обработка видео.
+Установка: python recompress_cli.py <команда> [аргументы]
+"""
+
+import sys
+import os
+import argparse
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from videotools.video import get_info, diagnose, format_duration, format_size
+from videotools.compress import compress, PRESET_LABELS
+from videotools.trim import trim, trim_reencode
+from videotools.concat import concat
+from videotools.filters import apply_filters
+from videotools.convert import change_fps, extract_audio, replace_audio
+from videotools.watermark import add_text, add_watermark
+from videotools.audio import process_audio
+from videotools.stabilize import stabilize
+from videotools.geometry import reverse, rotate, flip, resize
+from videotools.enhance import enhance
+
+
+def progress(pct, _msg=None):
+    print(f"\r  Прогресс: {pct}%", end="", flush=True)
+    return False
+
+
+def cmd_compress(args):
+    print(f"Сжатие: {args.input}")
+    print(f"Пресет: {args.preset} ({PRESET_LABELS[args.preset]})")
+    before = os.path.getsize(args.input)
+    out, _ = compress(args.input, preset=args.preset, encoder=args.encoder,
+                      quality=args.quality, gop=args.gop,
+                      output_path=args.output,
+                      progress_callback=progress)
+    after = os.path.getsize(out)
+    print(f"\n{format_size(before)} → {format_size(after)} (в {before/after:.1f} раз)")
+    print(f"Файл: {out}")
+
+
+def cmd_trim(args):
+    before = os.path.getsize(args.input)
+    out, _ = trim(args.input, start_sec=args.start, end_sec=args.end,
+                  output_path=args.output, progress_callback=progress)
+    after = os.path.getsize(out)
+    print(f"\n{format_size(before)} → {format_size(after)}")
+    print(f"Файл: {out}")
+
+
+def cmd_concat(args):
+    paths = args.files
+    if len(paths) < 2:
+        print("Нужно минимум 2 файла")
+        return
+    before = sum(os.path.getsize(p) for p in paths if os.path.isfile(p))
+    base, _ = os.path.splitext(paths[0])
+    out_path = args.output or f"{base}_joined.mp4"
+    out, _ = concat(paths, output_path=out_path, transition=args.transition or "none",
+                    progress_callback=progress)
+    after = os.path.getsize(out)
+    print(f"\n{format_size(before)} → {format_size(after)}")
+    print(f"Файл: {out}")
+
+
+def cmd_filters(args):
+    before = os.path.getsize(args.input)
+    out, _ = apply_filters(args.input, denoise=args.denoise, sharpen=args.sharpen,
+                           preset=args.preset, output_path=args.output,
+                           progress_callback=progress)
+    after = os.path.getsize(out)
+    print(f"\n{format_size(before)} → {format_size(after)}")
+    print(f"Файл: {out}")
+
+
+def cmd_convert(args):
+    before = os.path.getsize(args.input)
+    out, _ = change_fps(args.input, target_fps=args.fps, preset=args.preset,
+                        output_path=args.output, progress_callback=progress)
+    after = os.path.getsize(out)
+    print(f"\n{format_size(before)} → {format_size(after)}")
+    print(f"Файл: {out}")
+
+
+def cmd_extract_audio(args):
+    out, _ = extract_audio(args.input, format=args.format, output_path=args.output)
+    print(f"Аудио извлечено: {out}")
+
+
+def cmd_watermark(args):
+    before = os.path.getsize(args.input)
+    if args.text:
+        out, _ = add_text(args.input, args.text, position=args.position,
+                          output_path=args.output, progress_callback=progress)
+    elif args.image:
+        out, _ = add_watermark(args.input, args.image, position=args.position,
+                               output_path=args.output, progress_callback=progress)
+    else:
+        print("Укажите --text или --image")
+        return
+    after = os.path.getsize(out)
+    print(f"\n{format_size(before)} → {format_size(after)}")
+    print(f"Файл: {out}")
+
+
+def cmd_audio(args):
+    before = os.path.getsize(args.input)
+    out, _ = process_audio(
+        args.input, output_path=args.output,
+        volume=args.volume, fade_in=args.fade_in, fade_out=args.fade_out,
+        normalize=args.normalize, denoise=args.denoise,
+        speed=args.speed, mute=args.mute,
+        eq=args.eq,
+        compressor=args.compressor,
+        progress_callback=progress,
+    )
+    if out:
+        after = os.path.getsize(out)
+        print(f"\n{format_size(before)} → {format_size(after)}")
+        print(f"Файл: {out}")
+
+
+def cmd_stabilize(args):
+    before = os.path.getsize(args.input)
+    out, _ = stabilize(args.input, smoothing=args.smoothing, output_path=args.output,
+                       progress_callback=progress)
+    if out:
+        after = os.path.getsize(out)
+        print(f"\n{format_size(before)} → {format_size(after)}")
+        print(f"Файл: {out}")
+
+
+def cmd_reverse(args):
+    before = os.path.getsize(args.input)
+    out, _ = reverse(args.input, output_path=args.output, progress_callback=progress)
+    if out:
+        after = os.path.getsize(out)
+        print(f"\n{format_size(before)} → {format_size(after)}")
+        print(f"Файл: {out}")
+
+
+def cmd_rotate(args):
+    before = os.path.getsize(args.input)
+    out, _ = rotate(args.input, angle=args.angle, output_path=args.output,
+                    progress_callback=progress)
+    if out:
+        after = os.path.getsize(out)
+        print(f"\n{format_size(before)} → {format_size(after)}")
+        print(f"Файл: {out}")
+
+
+def cmd_flip(args):
+    before = os.path.getsize(args.input)
+    out, _ = flip(args.input, direction=args.direction, output_path=args.output,
+                  progress_callback=progress)
+    if out:
+        after = os.path.getsize(out)
+        print(f"\n{format_size(before)} → {format_size(after)}")
+        print(f"Файл: {out}")
+
+
+def cmd_resize(args):
+    before = os.path.getsize(args.input)
+    kw = {}
+    if args.scale: kw["scale"] = args.scale
+    elif args.width: kw["width"] = args.width
+    elif args.height: kw["height"] = args.height
+    else:
+        print("Укажите --width, --height или --scale"); return
+    out, _ = resize(args.input, output_path=args.output, progress_callback=progress, **kw)
+    if out:
+        after = os.path.getsize(out)
+        print(f"\n{format_size(before)} → {format_size(after)}")
+        print(f"Файл: {out}")
+
+
+def cmd_enhance(args):
+    before = os.path.getsize(args.input)
+    out, _ = enhance(
+        args.input, output_path=args.output,
+        fps_mode=args.fps, custom_fps=args.custom_fps,
+        denoise=args.denoise, sharpen=args.sharpen,
+        compress_preset=args.preset,
+        progress_callback=progress,
+    )
+    if out:
+        after = os.path.getsize(out)
+        print(f"\n{format_size(before)} → {format_size(after)}")
+        print(f"Файл: {out}")
+
+
+def cmd_diagnose(args):
+    print(diagnose(args.input))
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Video Toolkit CLI")
+    sub = parser.add_subparsers(dest="command")
+
+    # compress
+    cp = sub.add_parser("compress", help="Сжатие видео")
+    cp.add_argument("input")
+    cp.add_argument("--preset", default="balanced",
+                    choices=["archive", "high", "balanced", "small", "tiny"])
+    cp.add_argument("--encoder", default="auto")
+    cp.add_argument("--quality", type=int)
+    cp.add_argument("--gop", type=int)
+    cp.add_argument("-o", "--output")
+
+    # trim
+    tr = sub.add_parser("trim", help="Обрезка")
+    tr.add_argument("input")
+    tr.add_argument("--start", type=float, default=0)
+    tr.add_argument("--end", type=float)
+    tr.add_argument("-o", "--output")
+
+    # concat
+    cc = sub.add_parser("concat", help="Склейка")
+    cc.add_argument("files", nargs="+")
+    cc.add_argument("--transition", choices=["none", "fade"], default="none")
+    cc.add_argument("-o", "--output")
+
+    # filters
+    fl = sub.add_parser("filters", help="Фильтры")
+    fl.add_argument("input")
+    fl.add_argument("--denoise", choices=["off", "light", "medium", "strong"], default="off")
+    fl.add_argument("--sharpen", choices=["off", "light", "medium", "strong"], default="off")
+    fl.add_argument("--preset", default="balanced",
+                    choices=["archive", "high", "balanced", "small", "tiny"])
+    fl.add_argument("-o", "--output")
+
+    # convert
+    cv = sub.add_parser("convert", help="Конвертация FPS")
+    cv.add_argument("input")
+    cv.add_argument("--fps", type=int, default=60)
+    cv.add_argument("--preset", default="balanced")
+    cv.add_argument("-o", "--output")
+
+    # extract audio
+    ea = sub.add_parser("extract-audio", help="Извлечь аудио")
+    ea.add_argument("input")
+    ea.add_argument("--format", default="mp3")
+    ea.add_argument("-o", "--output")
+
+    # watermark
+    wm = sub.add_parser("watermark", help="Водяной знак")
+    wm.add_argument("input")
+    wm.add_argument("--text")
+    wm.add_argument("--image")
+    wm.add_argument("--position", default="bottom-right",
+                    choices=["top-left", "top-right", "bottom-left", "bottom-right", "center"])
+    wm.add_argument("-o", "--output")
+
+    # diagnose
+    dg = sub.add_parser("diagnose", help="Диагностика видео")
+    dg.add_argument("input")
+
+    # audio
+    au = sub.add_parser("audio", help="Обработка аудио")
+    au.add_argument("input")
+    au.add_argument("--volume", type=float, help="Громкость (1.0=исходная)")
+    au.add_argument("--fade-in", type=float, help="Fade in, сек")
+    au.add_argument("--fade-out", type=float, help="Fade out, сек")
+    au.add_argument("--normalize", action="store_true", help="Нормализовать громкость")
+    au.add_argument("--denoise", choices=["off","light","medium","strong"], default="off")
+    au.add_argument("--speed", type=float, help="Скорость (0.5-2.0)")
+    au.add_argument("--mute", action="store_true", help="Убрать звук")
+    au.add_argument("--eq", type=int, nargs=9, metavar=("63","125","250","500","1k","2k","4k","8k","16k"),
+                    help="9 значений эквалайзера (-20..20 dB)")
+    au.add_argument("--compressor", action="store_true", help="Компрессор")
+    au.add_argument("-o", "--output")
+
+    # stabilize
+    st = sub.add_parser("stabilize", help="Стабилизация видео")
+    st.add_argument("input")
+    st.add_argument("--smoothing", type=int, default=10, help="Сглаживание 1-30 (10=стандарт)")
+    st.add_argument("-o", "--output")
+
+    # reverse
+    rv = sub.add_parser("reverse", help="Видео задом наперёд")
+    rv.add_argument("input")
+    rv.add_argument("-o", "--output")
+
+    # rotate
+    rt = sub.add_parser("rotate", help="Поворот видео")
+    rt.add_argument("input")
+    rt.add_argument("--angle", type=int, required=True, choices=[90, 180, 270])
+    rt.add_argument("-o", "--output")
+
+    # flip
+    fp = sub.add_parser("flip", help="Отражение видео")
+    fp.add_argument("input")
+    fp.add_argument("--direction", choices=["horizontal", "vertical", "both"], default="horizontal")
+    fp.add_argument("-o", "--output")
+
+    # resize
+    rs = sub.add_parser("resize", help="Изменение разрешения")
+    rs.add_argument("input")
+    rs.add_argument("--width", type=int, help="Ширина")
+    rs.add_argument("--height", type=int, help="Высота")
+    rs.add_argument("--scale", type=float, help="Масштаб (0.5 = вдвое меньше)")
+    rs.add_argument("-o", "--output")
+
+    # enhance
+    en = sub.add_parser("enhance", help="Улучшение: FPS→фильтры→сжатие")
+    en.add_argument("input")
+    en.add_argument("--fps", choices=["off", "auto", "custom"], default="auto")
+    en.add_argument("--custom-fps", type=int, help="Ручной целевой FPS")
+    en.add_argument("--denoise", choices=["off","light","medium","strong"], default="light")
+    en.add_argument("--sharpen", choices=["off","light","medium","strong"], default="light")
+    en.add_argument("--preset", default="balanced",
+                    choices=["archive","high","balanced","small","tiny"])
+    en.add_argument("-o", "--output")
+
+    args = parser.parse_args()
+
+    if not args.command:
+        parser.print_help()
+        return
+
+    try:
+        {"compress": cmd_compress, "trim": cmd_trim, "concat": cmd_concat,
+         "filters": cmd_filters, "convert": cmd_convert,
+         "extract-audio": cmd_extract_audio, "watermark": cmd_watermark,
+         "diagnose": cmd_diagnose, "audio": cmd_audio,
+         "stabilize": cmd_stabilize,
+         "reverse": cmd_reverse, "rotate": cmd_rotate,
+         "flip": cmd_flip, "resize": cmd_resize,
+         "enhance": cmd_enhance,
+         }[args.command](args)
+    except FileNotFoundError as e:
+        print(f"[ОШИБКА] {e}")
+    except Exception as e:
+        print(f"[ОШИБКА] {e}")
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
