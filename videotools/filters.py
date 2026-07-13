@@ -1,8 +1,27 @@
-"""Фильтры: denoise, sharpen, color correction."""
+"""Фильтры: denoise, sharpen, color correction, artifact removal."""
 
 import os
 import subprocess
 from .compress import compress as _compress
+
+
+def remove_artifacts(input_path, output_path=None, strength="medium",
+                     progress_callback=None, cancel_check=None):
+    """
+    Убирает артефакты сжатия (блокинг, «квадраты»).
+
+    strength: "light" / "medium" / "strong"
+    Использует deblock (H.264 деблокинг) — быстро, предназначен именно для этого.
+    """
+    strength_map = {"light": "weak", "medium": "strong", "strong": "strong"}
+    db = strength_map.get(strength, "strong")
+    vf = f"deblock=filter={db}:block=8"
+
+    return _compress(
+        input_path, output_path=output_path, vf=vf,
+        preset="high",
+        progress_callback=progress_callback, cancel_check=cancel_check,
+    )
 
 
 def apply_filters(input_path, output_path=None, denoise="off", sharpen="off",
@@ -20,11 +39,11 @@ def apply_filters(input_path, output_path=None, denoise="off", sharpen="off",
     """
     filters = []
 
-    # Denoise: hqdn3d (high quality denoise 3d)
+    # Denoise: atadenoise (temporal — смотрит на соседние кадры)
     dn_map = {
-        "light":  "hqdn3d=2:1:3:3",
-        "medium": "hqdn3d=4:2:6:4",
-        "strong": "hqdn3d=8:4:12:6",
+        "light":  "atadenoise=0a=0.02:0b=0.03:1a=0.02:1b=0.03:2a=0.02:2b=0.03",
+        "medium": "atadenoise=0a=0.05:0b=0.05:1a=0.05:1b=0.05:2a=0.05:2b=0.05",
+        "strong": "atadenoise=0a=0.1:0b=0.1:1a=0.1:1b=0.1:2a=0.1:2b=0.1",
     }
     if denoise in dn_map:
         filters.append(dn_map[denoise])
