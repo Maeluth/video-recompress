@@ -17,7 +17,7 @@ from videotools.ffmpeg import (
     find_ffmpeg, ensure_ffmpeg, detect_gpu_encoder, ENCODER_META,
     run_ffmpeg,
 )
-from videotools.video import get_info, format_duration, format_size, estimate_size
+from videotools.video import get_info, format_duration, format_size, estimate_size, is_valid_video
 from videotools.compress import compress, PRESET_CONFIG, PRESET_LABELS
 from videotools.trim import trim
 from videotools.concat import concat
@@ -33,10 +33,13 @@ from videotools.subtitles import burn_subtitles
 from videotools.gif import video_to_gif, image_to_video, extract_frames
 from videotools.chroma import chromakey, chromakey_replace
 from videotools.speed import speed as speed_fn
-from videotools.enhance import enhance
+from videotools.upscale import upscale
+from videotools.pipeline import run_pipeline
+from videotools.gpu_pipeline import gpu_compress
 from videotools.recipes import list_recipes, save_recipe, delete_recipe, run_recipe
 from videotools.updater import check_update, CURRENT_VERSION
 from videotools.reports import generate_report
+from videotools.upscale import upscale
 
 WINDOW_TITLE = "Video Toolkit |\\T/| TieflingMori"
 WINDOW_SIZE = "780x700"
@@ -323,16 +326,16 @@ class App:
         self.root.config(menu=menubar)
 
         video_menu = tk.Menu(menubar, tearoff=0)
-        video_menu.add_command(label="Сжатие", command=lambda: self._switch_tab(0))
+        video_menu.add_command(label="Сжатие         Ctrl+1", command=lambda: self._switch_tab(0))
         video_menu.add_command(label="Обрезка", command=lambda: self._switch_tab(1))
         video_menu.add_command(label="Склейка", command=lambda: self._switch_tab(2))
-        video_menu.add_command(label="Фильтры (шум/чёткость)", command=lambda: self._switch_tab(3))
+        video_menu.add_command(label="Фильтры (шум)  Ctrl+2", command=lambda: self._switch_tab(3))
         video_menu.add_command(label="Конвертация", command=lambda: self._switch_tab(4))
         video_menu.add_command(label="Водяной знак", command=lambda: self._switch_tab(5))
         menubar.add_cascade(label="Видео", menu=video_menu)
 
         batch_menu = tk.Menu(menubar, tearoff=0)
-        batch_menu.add_command(label="Пакетная обработка", command=lambda: self._switch_tab(6))
+        batch_menu.add_command(label="Пакетная обработка  Ctrl+8", command=lambda: self._switch_tab(6))
         batch_menu.add_command(label="Очередь задач", command=lambda: self._switch_tab(11))
         menubar.add_cascade(label="Инструменты", menu=batch_menu)
 
@@ -341,16 +344,17 @@ class App:
         menubar.add_cascade(label="Аудио", menu=audio_menu)
 
         fx_menu = tk.Menu(menubar, tearoff=0)
-        fx_menu.add_command(label="Стабилизация", command=lambda: self._switch_tab(9))
+        fx_menu.add_command(label="Стабилизация        Ctrl+3", command=lambda: self._switch_tab(9))
         fx_menu.add_command(label="Геометрия", command=lambda: self._switch_tab(10))
         fx_menu.add_command(label="Хромакей", command=lambda: self._switch_tab(14))
-        fx_menu.add_command(label="Улучшение (3-этап)", command=lambda: self._switch_tab(15))
+        fx_menu.add_command(label="Конструктор        Ctrl+4", command=lambda: self._switch_tab(15))
+        fx_menu.add_command(label="Апскейл             Ctrl+9", command=lambda: self._switch_tab(16))
         menubar.add_cascade(label="Эффекты", menu=fx_menu)
 
         export_menu = tk.Menu(menubar, tearoff=0)
-        export_menu.add_command(label="GIF & Кадры", command=lambda: self._switch_tab(13))
-        export_menu.add_command(label="Субтитры", command=lambda: self._switch_tab(12))
-        export_menu.add_command(label="Сравнение", command=lambda: self._switch_tab(7))
+        export_menu.add_command(label="GIF & Кадры        Ctrl+6", command=lambda: self._switch_tab(13))
+        export_menu.add_command(label="Субтитры           Ctrl+5", command=lambda: self._switch_tab(12))
+        export_menu.add_command(label="Сравнение          Ctrl+7", command=lambda: self._switch_tab(7))
         menubar.add_cascade(label="Экспорт", menu=export_menu)
 
         # Рецепты
@@ -359,6 +363,8 @@ class App:
         recipe_menu.add_command(label="Загрузить рецепт...", command=self._recipe_load)
         recipe_menu.add_separator()
         recipe_menu.add_command(label="Управление рецептами", command=self._recipe_manage)
+        recipe_menu.add_separator()
+        recipe_menu.add_command(label="Экспорт пресета в .bat", command=self._export_bat)
         menubar.add_cascade(label="Рецепты", menu=recipe_menu)
 
         # Вид (тема)
@@ -394,6 +400,18 @@ class App:
         self._tab_gif()
         self._tab_chroma()
         self._tab_enhance()
+        self._tab_upscale()
+
+        # Горячие клавиши
+        self.root.bind("<Control-Key-1>", lambda e: self._switch_tab(0))
+        self.root.bind("<Control-Key-2>", lambda e: self._switch_tab(3))
+        self.root.bind("<Control-Key-3>", lambda e: self._switch_tab(9))
+        self.root.bind("<Control-Key-4>", lambda e: self._switch_tab(15))
+        self.root.bind("<Control-Key-5>", lambda e: self._switch_tab(12))
+        self.root.bind("<Control-Key-6>", lambda e: self._switch_tab(13))
+        self.root.bind("<Control-Key-7>", lambda e: self._switch_tab(7))
+        self.root.bind("<Control-Key-8>", lambda e: self._switch_tab(6))
+        self.root.bind("<Control-Key-9>", lambda e: self._switch_tab(16))
 
         bottom = ttk.Frame(self.root, padding=(12, 4))
         bottom.pack(fill="x", side="bottom")
@@ -544,6 +562,10 @@ class App:
     def _check_cancel(self): return self.cancel_flag
 
     def _done(self, before_size, after_size, out_path):
+        if not is_valid_video(out_path, min_size_kb=50):
+            self._error("Выходной файл повреждён или пуст. Возможно, ffmpeg завершился с ошибкой.\n"
+                       f"Файл: {out_path}")
+            return
         ratio = before_size / after_size if after_size > 0 else 1
         elapsed = time.time() - self._op_start_time
         self.root.after(0, lambda: self.progress.configure(value=100))
@@ -2076,119 +2098,419 @@ class App:
         self._run_in_thread(target)
 
     # ==================================================================
-    # Tab 16: Улучшение (FPS → Фильтры → Сжатие)
+    # Tab 16: Конструктор (конвейер обработки)
     # ==================================================================
 
     def _tab_enhance(self):
         tab = ttk.Frame(self.notebook)
-        self.notebook.add(tab, text="Улучшение")
+        self.notebook.add(tab, text="Конструктор")
         tab.columnconfigure(0, weight=1)
 
         self.en_file = self._drop_entry(tab, 0, label="Видео:")
 
-        # Этап 1: FPS
-        fps_frame = ttk.LabelFrame(tab, text="1. Плавность (FPS)", padding=6)
-        fps_frame.grid(row=1, column=0, columnspan=3, sticky="ew", padx=12, pady=(6, 2))
+        # Шаги конвейера
+        steps_frame = ttk.Frame(tab)
+        steps_frame.grid(row=1, column=0, columnspan=3, sticky="nsew", padx=8, pady=4)
+        tab.rowconfigure(1, weight=1)
 
-        self.en_fps_mode = tk.StringVar(value="auto")
-        ttk.Radiobutton(fps_frame, text="Без изменений", variable=self.en_fps_mode,
-                        value="off", command=self._en_fps_toggle).pack(side="left")
-        ttk.Radiobutton(fps_frame, text="×2 (авто)", variable=self.en_fps_mode,
-                        value="auto", command=self._en_fps_toggle).pack(side="left", padx=6)
-        ttk.Radiobutton(fps_frame, text="Ручной FPS:", variable=self.en_fps_mode,
-                        value="custom", command=self._en_fps_toggle).pack(side="left", padx=6)
-        self.en_custom_fps = tk.StringVar(value="60")
-        self.en_fps_entry = ttk.Entry(fps_frame, textvariable=self.en_custom_fps, width=6)
-        self.en_fps_entry.pack(side="left", padx=4)
-        self._en_fps_label = ttk.Label(fps_frame, text="", font=("Segoe UI", 8), foreground="#888")
-        self._en_fps_label.pack(side="left", padx=6)
-        self._en_fps_toggle()
+        canvas = tk.Canvas(steps_frame, highlightthickness=0)
+        scrollbar = ttk.Scrollbar(steps_frame, orient="vertical", command=canvas.yview)
+        self.en_scroll = ttk.Frame(canvas)
+        self.en_scroll.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.create_window((0, 0), window=self.en_scroll, anchor="nw")
+        canvas.configure(yscrollcommand=scrollbar.set)
+        canvas.pack(side="left", fill="both", expand=True)
+        scrollbar.pack(side="right", fill="y")
 
-        ttk.Label(fps_frame, text="×2: 30→60, 60→120. Интерполяция CPU, медленно.",
-                  font=("Segoe UI", 8), foreground="#cc6600").pack(side="left", padx=(16, 0))
+        # Переменные для шагов
+        self.en_artifacts = tk.BooleanVar(value=False)
+        self.en_artifacts_val = tk.StringVar(value="medium")
+        self.en_restore_motion = tk.BooleanVar(value=False)  # tmedian — по умолчанию ВЫКЛ
+        self.en_restore_radius = tk.IntVar(value=2)  # 1=простой, 2-3=адаптивный
 
-        # Этап 2: Фильтры
-        fl_frame = ttk.LabelFrame(tab, text="2. Чёткость (фильтры)", padding=6)
-        fl_frame.grid(row=2, column=0, columnspan=3, sticky="ew", padx=12, pady=(6, 2))
+        self.en_fps = tk.BooleanVar(value=True)
+        self.en_fps_val = tk.IntVar(value=60)
+        self.en_fps_quality = tk.BooleanVar(value=False)  # Качественная интерполяция
 
-        ttk.Label(fl_frame, text="Denoise:").pack(side="left")
-        self.en_dn = tk.StringVar(value="light")
-        ttk.Combobox(fl_frame, textvariable=self.en_dn,
-                     values=["off", "light", "medium", "strong"],
-                     state="readonly", width=10).pack(side="left", padx=6)
+        self.en_dn = tk.BooleanVar(value=True)
+        self.en_dn_val = tk.StringVar(value="medium")
+        self.en_dn_gpu = tk.BooleanVar(value=True)  # GPU (vpp_qsv) vs CPU (hqdn3d/nlmeans)
 
-        ttk.Label(fl_frame, text="Sharpen:").pack(side="left", padx=(16, 0))
-        self.en_sh = tk.StringVar(value="light")
-        ttk.Combobox(fl_frame, textvariable=self.en_sh,
-                     values=["off", "light", "medium", "strong"],
-                     state="readonly", width=10).pack(side="left", padx=6)
+        self.en_sh = tk.BooleanVar(value=False)
+        self.en_sh_val = tk.StringVar(value="medium")
+        self.en_sh_gpu = tk.BooleanVar(value=True)  # GPU (vpp_qsv detail) vs CPU (unsharp)
 
-        ttk.Label(fl_frame, text="(применяются ПЕРЕД сжатием — улучшает качество и уменьшает размер)",
-                  font=("Segoe UI", 8), foreground="#888").pack(side="left", padx=(16, 0))
+        self.en_up = tk.BooleanVar(value=False)
+        self.en_up_val = tk.DoubleVar(value=2.0)
+        self.en_up_gpu = tk.BooleanVar(value=True)  # GPU (scale_qsv) vs CPU (lanczos)
 
-        # Этап 3: Сжатие
-        cmp_frame = ttk.LabelFrame(tab, text="3. Сжатие (последний этап)", padding=6)
-        cmp_frame.grid(row=3, column=0, columnspan=3, sticky="ew", padx=12, pady=(6, 2))
+        self.en_color = tk.BooleanVar(value=False)
+        self.en_bright = tk.DoubleVar(value=0.0)
+        self.en_contrast = tk.DoubleVar(value=1.0)
+        self.en_sat = tk.DoubleVar(value=1.0)
 
-        ttk.Label(cmp_frame, text="Качество:").pack(side="left")
-        self.en_preset = tk.StringVar(value="balanced")
-        ttk.Combobox(cmp_frame, textvariable=self.en_preset,
-                     values=list(PRESET_LABELS.keys()), state="readonly", width=14).pack(side="left", padx=6)
-        ttk.Label(cmp_frame, text="(сжатие ПОСЛЕ фильтров — битрейт тратится на полезное, а не на шум)",
-                  font=("Segoe UI", 8), foreground="#1a7a1a").pack(side="left", padx=(6, 0))
+        self.en_cmp = tk.BooleanVar(value=True)
+        self.en_cmp_val = tk.StringVar(value="balanced")
 
-        ttk.Label(tab, text="Порядок: FPS → Denoise/Sharpen → Сжатие. Каждый этап зависит от предыдущего.",
-                  font=("Segoe UI", 8)).grid(row=4, column=0, columnspan=3, sticky="w", padx=12, pady=(4, 10))
+        self.en_check = tk.BooleanVar(value=False)
+        self.en_check_val = tk.IntVar(value=38)
+
+        self._en_build_step(0, "0. Артефакты", "Убрать дефекты сжатия (deblock)", self.en_artifacts, self._en_art_ui,
+                            "Убирает «квадраты» из исходного видео ПЕРЕД обработкой.\n"
+                            "deblock — быстрый H.264-деблокинг.")
+        self._en_build_step(1, "1. FPS", "Плавность (CPU)", self.en_fps, self._en_fps_ui,
+                            "30→60, 60→120. Только CPU — нет GPU-интерполяции.")
+        self._en_build_step(2, "2. Denoise", "Убрать шум (временной)", self.en_dn, self._en_dn_ui,
+                            "Убирает зернистость, сохраняя детали. atadenoise — смотрит на\n"
+                            "соседние кадры, отличает шум от текстуры. GPU — vpp_qsv (мгновенно).")
+        self._en_build_step(3, "3. Sharpen", "Добавить чёткость", self.en_sh, self._en_sh_ui,
+                            "GPU — vpp_qsv detail. CPU — unsharp.")
+        self._en_build_step(4, "4. Апскейл", "Увеличить разрешение", self.en_up, self._en_up_ui,
+                            "GPU — scale_qsv (мгновенно). CPU — lanczos+nlmeans.")
+        self._en_build_step(5, "5. Цвет", "Цветокоррекция", self.en_color, self._en_color_ui,
+                            "Яркость, контраст, насыщенность. GPU — procamp, CPU — eq.")
+        self._en_build_step(6, "6. Сжатие", "Сжать видео (всегда GPU)", self.en_cmp, self._en_cmp_ui,
+                            "HEVC QSV или авто-определение GPU.")
+        self._en_build_step(7, "7. Проверка", "Авто-контроль качества (CPU)", self.en_check, self._en_check_ui,
+                            "После сжатия: PSNR < порога → авто-sharpen.")
 
         bf = ttk.Frame(tab)
-        bf.grid(row=5, column=0, columnspan=3, pady=6, padx=12, sticky="w")
-        ttk.Button(bf, text="Улучшить", command=self._run_enhance).pack(side="left")
+        bf.grid(row=2, column=0, columnspan=3, pady=8, padx=12, sticky="w")
+        ttk.Button(bf, text="Запустить конвейер", command=self._run_pipeline).pack(side="left")
         ttk.Button(bf, text="Отмена",
                    command=lambda: setattr(self, "cancel_flag", True)).pack(side="left", padx=8)
 
-    def _en_fps_toggle(self):
-        mode = self.en_fps_mode.get()
-        if mode == "custom":
-            self.en_fps_entry.configure(state="normal")
-        else:
-            self.en_fps_entry.configure(state="disabled")
+    def _en_build_step(self, row, title, desc, var, ui_fn, hint):
+        frame = ttk.LabelFrame(self.en_scroll, text=title, padding=6)
+        frame.grid(row=row, column=0, sticky="ew", padx=4, pady=2)
+        frame.columnconfigure(0, weight=1)
 
-        if mode == "auto":
-            path = self.en_file.get()
-            if path and os.path.isfile(path):
-                info = get_info(path)
-                src = int(float(info.get("fps", 30)))
-                tgt = src * 2
-                self._en_fps_label.configure(text=f"({src}→{tgt} fps)")
-            else:
-                self._en_fps_label.configure(text="")
-        else:
-            self._en_fps_label.configure(text="")
+        if not hasattr(self, "_en_inner_frames"):
+            self._en_inner_frames = {}
 
-    def _run_enhance(self):
+        hdr = ttk.Frame(frame)
+        hdr.grid(row=0, column=0, sticky="ew")
+        ttk.Label(hdr, text=desc, font=("Segoe UI", 9, "bold")).pack(side="left")
+
+        inner = ttk.Frame(frame)
+        inner.grid(row=1, column=0, sticky="ew", pady=(2, 0))
+        self._en_inner_frames[row] = inner
+
+        def _toggle():
+            ui_fn(inner)
+
+        ttk.Radiobutton(hdr, text="Вкл", variable=var, value=True,
+                        command=_toggle).pack(side="right", padx=2)
+        ttk.Radiobutton(hdr, text="Нет", variable=var, value=False,
+                        command=_toggle).pack(side="right", padx=2)
+
+        ui_fn(inner)
+
+        if hint:
+            ttk.Label(frame, text=hint, font=("Segoe UI", 8), foreground="#888").grid(
+                row=2, column=0, sticky="w", pady=(2, 0))
+
+    def _en_art_ui(self, parent):
+        for w in parent.winfo_children(): w.destroy()
+        if self.en_artifacts.get():
+            ttk.Label(parent, text="Сила:").pack(side="left")
+            ttk.Combobox(parent, textvariable=self.en_artifacts_val,
+                         values=["light", "medium", "strong"], state="readonly", width=10).pack(side="left", padx=6)
+            ttk.Label(parent, text="(deblock)", font=("Segoe UI", 8), foreground="#888").pack(side="left", padx=6)
+            # Восстановление размытия
+            ttk.Separator(parent, orient="vertical").pack(side="left", padx=(16, 8), fill="y")
+            ttk.Checkbutton(parent, text="Восст. размытие (tmedian)",
+                            variable=self.en_restore_motion).pack(side="left")
+            ttk.Label(parent, text="Радиус:").pack(side="left", padx=(8, 2))
+            ttk.Combobox(parent, textvariable=self.en_restore_radius,
+                         values=[1, 2, 3], state="readonly", width=3).pack(side="left")
+            ttk.Label(parent,
+                      text="r=1 просто | r=2 адаптивно | r=3 сильно. r≥2: авто-маска по движению",
+                      font=("Segoe UI", 7), foreground="#1a7a1a").pack(side="left", padx=4)
+
+    # UI-функции для каждого шага
+    def _en_fps_ui(self, parent):
+        for w in parent.winfo_children(): w.destroy()
+        if self.en_fps.get():
+            ttk.Label(parent, text="Целевой FPS:").pack(side="left")
+            ttk.Combobox(parent, textvariable=self.en_fps_val,
+                         values=[24, 30, 60, 120], state="readonly", width=5).pack(side="left", padx=6)
+            ttk.Checkbutton(parent, text="Качественная (медленнее)", variable=self.en_fps_quality).pack(side="left", padx=12)
+
+    def _en_dn_ui(self, parent):
+        for w in parent.winfo_children(): w.destroy()
+        if self.en_dn.get():
+            ttk.Label(parent, text="Уровень:").pack(side="left")
+            ttk.Combobox(parent, textvariable=self.en_dn_val,
+                         values=["light", "medium", "strong"], state="readonly", width=10).pack(side="left", padx=6)
+            gpu_btn = ttk.Checkbutton(parent, text="GPU (vpp_qsv)", variable=self.en_dn_gpu)
+            gpu_btn.pack(side="left", padx=12)
+            gpu_btn.state(["!disabled"] if detect_gpu_encoder() and "qsv" in detect_gpu_encoder() else ["disabled"])
+
+    def _en_sh_ui(self, parent):
+        for w in parent.winfo_children(): w.destroy()
+        if self.en_sh.get():
+            ttk.Label(parent, text="Уровень:").pack(side="left")
+            ttk.Combobox(parent, textvariable=self.en_sh_val,
+                         values=["light", "medium", "strong"], state="readonly", width=10).pack(side="left", padx=6)
+            ttk.Checkbutton(parent, text="GPU (vpp_qsv)", variable=self.en_sh_gpu).pack(side="left", padx=12)
+
+    def _en_up_ui(self, parent):
+        for w in parent.winfo_children(): w.destroy()
+        if self.en_up.get():
+            ttk.Label(parent, text="Масштаб:").pack(side="left")
+            ttk.Scale(parent, from_=1.0, to=4.0, variable=self.en_up_val, orient="horizontal", length=100).pack(side="left", padx=6)
+            lbl = ttk.Label(parent, text=f"{self.en_up_val.get():.1f}x")
+            lbl.pack(side="left")
+            self.en_up_val.trace_add("write", lambda *a: lbl.configure(text=f"{self.en_up_val.get():.1f}x"))
+            ttk.Checkbutton(parent, text="GPU (scale_qsv)", variable=self.en_up_gpu).pack(side="left", padx=12)
+
+    def _en_color_ui(self, parent):
+        for w in parent.winfo_children(): w.destroy()
+        if self.en_color.get():
+            for label, var, rng in [("Ярк:", self.en_bright, (-0.5, 0.5)),
+                                     ("Конт:", self.en_contrast, (0.5, 2.0)),
+                                     ("Нас:", self.en_sat, (0.0, 3.0))]:
+                ttk.Label(parent, text=label).pack(side="left", padx=(4, 0))
+                ttk.Scale(parent, from_=rng[0], to=rng[1], variable=var, orient="horizontal", length=80).pack(side="left", padx=2)
+
+    def _en_cmp_ui(self, parent):
+        for w in parent.winfo_children(): w.destroy()
+        if self.en_cmp.get():
+            ttk.Label(parent, text="Качество:").pack(side="left")
+            ttk.Combobox(parent, textvariable=self.en_cmp_val,
+                         values=list(PRESET_LABELS.keys()), state="readonly", width=14).pack(side="left", padx=6)
+
+    def _en_check_ui(self, parent):
+        for w in parent.winfo_children(): w.destroy()
+        if self.en_check.get():
+            ttk.Label(parent, text="Мин. PSNR:").pack(side="left")
+            ttk.Scale(parent, from_=30, to=45, variable=self.en_check_val, orient="horizontal", length=100).pack(side="left", padx=6)
+            lbl = ttk.Label(parent, text="38 dB")
+            lbl.pack(side="left")
+            self.en_check_val.trace_add("write", lambda *a: lbl.configure(text=f"{self.en_check_val.get()} dB"))
+
+    def _run_pipeline(self):
         path = self.en_file.get().strip()
         if not os.path.isfile(path): messagebox.showwarning("Файл", "Выберите видеофайл"); return
         before = os.path.getsize(path)
 
-        fps_mode = self.en_fps_mode.get()
-        custom_fps = int(self.en_custom_fps.get()) if fps_mode == "custom" else None
+        steps = [
+            {"id": "restore_motion", "enabled": self.en_restore_motion.get(), "params": {"radius": self.en_restore_radius.get()}},
+            {"id": "artifacts", "enabled": self.en_artifacts.get(),
+             "params": {"strength": self.en_artifacts_val.get()}},
+            {"id": "fps", "enabled": self.en_fps.get(),
+             "params": {"target_fps": self.en_fps_val.get()}, "ai": self.en_fps_quality.get()},
+            {"id": "denoise", "enabled": self.en_dn.get() and not self.en_dn_gpu.get(),
+             "params": {"level": self.en_dn_val.get()}},
+            {"id": "sharpen", "enabled": self.en_sh.get() and not self.en_sh_gpu.get(),
+             "params": {"level": self.en_sh_val.get()}},
+            {"id": "upscale", "enabled": self.en_up.get() and not self.en_up_gpu.get(),
+             "params": {"scale": self.en_up_val.get()}},
+            {"id": "color", "enabled": self.en_color.get(),
+             "params": {"brightness": self.en_bright.get(), "contrast": self.en_contrast.get(),
+                        "saturation": self.en_sat.get()}},
+            {"id": "compress", "enabled": self.en_cmp.get(),
+             "params": {"preset": self.en_cmp_val.get()}},
+            {"id": "autocheck", "enabled": self.en_check.get(),
+             "params": {"threshold": self.en_check_val.get()}},
+        ]
+        steps = [s for s in steps if s["enabled"]]
+        if not steps:
+            messagebox.showwarning("Конвейер", "Включите хотя бы один шаг"); return
+
+        # Если GPU-денойз/шарп/апскейл включены — используем gpu_compress как отдельный шаг
+        use_gpu_vpp = (
+            (self.en_dn.get() and self.en_dn_gpu.get()) or
+            (self.en_sh.get() and self.en_sh_gpu.get()) or
+            (self.en_up.get() and self.en_up_gpu.get()) or
+            self.en_color.get()
+        ) and self.en_cmp.get() and detect_gpu_encoder() and "qsv" in detect_gpu_encoder()
 
         def target():
             try:
-                out, c = enhance(
-                    path,
-                    fps_mode=fps_mode,
-                    custom_fps=custom_fps,
-                    denoise=self.en_dn.get(),
-                    sharpen=self.en_sh.get(),
-                    compress_preset=self.en_preset.get(),
-                    progress_callback=self._progress,
-                    cancel_check=self._check_cancel,
-                )
+                if use_gpu_vpp:
+                    # GPU-пайплайн: сначала CPU-шаги, потом gpu_compress
+                    current = path
+                    temp_files = []
+                    cpu_steps = [s for s in steps if s["id"] not in ("compress", "autocheck")]
+
+                    if cpu_steps:
+                        from videotools.pipeline import run_pipeline
+                        out, c = run_pipeline(path, output_path=None, steps=cpu_steps,
+                                              progress_callback=self._progress,
+                                              cancel_check=self._check_cancel)
+                        if c: self.root.after(0, lambda: self.status_var.set("Отменено")); return
+                        current = out
+                        temp_files.append(out)
+                        self.root.after(0, lambda: self.status_var.set("CPU-шаги: готово"))
+
+                    # GPU-сжатие
+                    dn_map = {"light": 20, "medium": 40, "strong": 70}
+                    sh_map = {"light": 20, "medium": 40, "strong": 70}
+                    kw = {"quality": PRESET_CONFIG.get(self.en_cmp_val.get(), PRESET_CONFIG["balanced"])["quality"],
+                          "speed_preset": "fast"}
+                    if self.en_dn.get() and self.en_dn_gpu.get():
+                        kw["denoise"] = dn_map.get(self.en_dn_val.get(), 0)
+                    if self.en_sh.get() and self.en_sh_gpu.get():
+                        kw["sharpen"] = sh_map.get(self.en_sh_val.get(), 0)
+                    if self.en_up.get() and self.en_up_gpu.get():
+                        kw["upscale_scale"] = self.en_up_val.get()
+                    if self.en_color.get():
+                        kw["brightness"] = self.en_bright.get()
+                        kw["contrast"] = self.en_contrast.get()
+                        kw["saturation"] = self.en_sat.get()
+
+                    out, c = gpu_compress(current, progress_callback=self._progress,
+                                          cancel_check=self._check_cancel, **kw)
+                    if c: self.root.after(0, lambda: self.status_var.set("Отменено")); return
+                    for fp in temp_files:
+                        try: os.remove(fp)
+                        except OSError: pass
+
+                    # Финальная проверка
+                    if not is_valid_video(out, min_size_kb=50):
+                        raise Exception("GPU-пайплайн: выходной файл повреждён или пуст")
+                    self._done(before, os.path.getsize(out), out)
+
+                else:
+                    # CPU-пайплайн (единый)
+                    from videotools.pipeline import run_pipeline
+                    out, c = run_pipeline(path, output_path=None, steps=steps,
+                                          progress_callback=self._progress,
+                                          cancel_check=self._check_cancel)
+                    if c: self.root.after(0, lambda: self.status_var.set("Отменено")); return
+                    if not is_valid_video(out, min_size_kb=50):
+                        raise Exception("Пайплайн: выходной файл повреждён или пуст")
+                    self._done(before, os.path.getsize(out), out)
+
+            except Exception as ex: self._error(str(ex))
+        self._run_in_thread(target)
+
+    # ==================================================================
+    # Tab 17: Апскейл
+    # ==================================================================
+
+    def _tab_upscale(self):
+        tab = ttk.Frame(self.notebook)
+        self.notebook.add(tab, text="Апскейл")
+        tab.columnconfigure(0, weight=1)
+
+        self.up_file = self._drop_entry(tab, 0, label="Видео:")
+
+        f1 = ttk.Frame(tab)
+        f1.grid(row=1, column=0, columnspan=3, sticky="w", padx=12, pady=4)
+        ttk.Label(f1, text="Масштаб:").pack(side="left")
+        self.up_scale = tk.DoubleVar(value=2.0)
+        ttk.Scale(f1, from_=1.0, to=4.0, variable=self.up_scale, orient="horizontal", length=150,
+                  command=lambda v: self.up_sval.configure(text=f"{float(v):.1f}x")).pack(side="left", padx=6)
+        self.up_sval = ttk.Label(f1, text="2.0x", width=5, font=("Segoe UI", 9, "bold"))
+        self.up_sval.pack(side="left")
+
+        ttk.Label(f1, text="Или точный размер:").pack(side="left", padx=(16, 0))
+        self.up_w = tk.StringVar(value="")
+        ttk.Entry(f1, textvariable=self.up_w, width=6).pack(side="left", padx=6)
+        ttk.Label(f1, text="×").pack(side="left")
+        self.up_h = tk.StringVar(value="")
+        ttk.Entry(f1, textvariable=self.up_h, width=6).pack(side="left", padx=4)
+
+        f2 = ttk.Frame(tab)
+        f2.grid(row=2, column=0, columnspan=3, sticky="w", padx=12, pady=2)
+        ttk.Label(f2, text="Качество:").pack(side="left")
+        self.up_mode = tk.StringVar(value="enhanced")
+        ttk.Radiobutton(f2, text="Быстрое (lanczos)", variable=self.up_mode, value="fast").pack(side="left", padx=6)
+        ttk.Radiobutton(f2, text="Улучшенное (nlmeans+sharpen)", variable=self.up_mode, value="enhanced").pack(side="left", padx=6)
+
+        ttk.Label(tab, text="Апскейл увеличивает разрешение. Улучшенный режим убирает шум и добавляет чёткость.\n"
+                  "Работает только на CPU. Большой масштаб = долго.",
+                  font=("Segoe UI", 8), foreground="#cc6600").grid(
+            row=3, column=0, columnspan=3, sticky="w", padx=12, pady=(4, 10))
+
+        bf = ttk.Frame(tab)
+        bf.grid(row=4, column=0, columnspan=3, pady=6, padx=12, sticky="w")
+        ttk.Button(bf, text="Апскейл", command=self._run_upscale).pack(side="left")
+        ttk.Button(bf, text="Отмена",
+                   command=lambda: setattr(self, "cancel_flag", True)).pack(side="left", padx=8)
+
+    def _run_upscale(self):
+        path = self.up_file.get().strip()
+        if not os.path.isfile(path): messagebox.showwarning("Файл", "Выберите видеофайл"); return
+        before = os.path.getsize(path)
+
+        tw = int(self.up_w.get()) if self.up_w.get().strip() else None
+        th = int(self.up_h.get()) if self.up_h.get().strip() else None
+        scale = self.up_scale.get() if not tw and not th else 2.0
+        mode = self.up_mode.get()
+
+        def target():
+            try:
+                out, c = upscale(path, target_width=tw, target_height=th,
+                                 scale=scale, mode=mode,
+                                 progress_callback=self._progress,
+                                 cancel_check=self._check_cancel)
                 if c: self.root.after(0, lambda: self.status_var.set("Отменено")); return
                 self._done(before, os.path.getsize(out), out)
             except Exception as ex: self._error(str(ex))
         self._run_in_thread(target)
+
+    # ==================================================================
+    # Экспорт пресета в .bat
+    # ==================================================================
+
+    def _export_bat(self):
+        preset = self.cp_preset.get()
+        path = filedialog.asksaveasfilename(
+            title="Сохранить .bat скрипт",
+            filetypes=[("BAT файл", "*.bat")],
+            defaultextension=".bat",
+            initialfile=f"compress_{preset}.bat",
+        )
+        if not path:
+            return
+
+        esc = chr(37)
+        # Находим ffmpeg
+        ffmpeg = find_ffmpeg()
+        ffmpeg_line = "ffmpeg" if not ffmpeg else ffmpeg
+
+        bat = f'''@echo off
+chcp 65001 >nul
+echo ====================================
+echo  Сжатие видео — пресет: {preset}
+echo  Экспортировано из Video Toolkit
+echo  Автор: TieflingMori |\\T/|
+echo ====================================
+echo.
+
+if "{esc}~1"=="" (
+    echo Перетащите видеофайл на этот скрипт!
+    pause
+    exit /b
+)
+
+set "INPUT={esc}~1"
+set "OUTPUT={esc}~dpn1_enc.mp4"
+
+echo Исходный: {esc}INPUT{esc}
+echo Выходной: {esc}OUTPUT{esc}
+echo.
+
+{ffmpeg_line} -hide_banner -y -i "{esc}INPUT{esc}" -c:v hevc_qsv -global_quality {PRESET_CONFIG[preset]["quality"]} -preset {PRESET_CONFIG[preset]["qsv"]["preset"]} -g {PRESET_CONFIG[preset]["qsv"]["gop"]} -bf 7 -b_strategy 1 -adaptive_i 1 -adaptive_b 1 -extbrc 1 -look_ahead_depth 40 -c:a aac -b:a 192k -movflags +faststart "{esc}OUTPUT{esc}"
+
+if {esc}ERRORLEVEL{esc}{esc} NEQ 0 (
+    echo.
+    echo ОШИБКА! ffmpeg не найден.
+    echo Установите: winget install ffmpeg
+    pause
+) else (
+    echo.
+    echo ГОТОВО! Файл: {esc}OUTPUT{esc}
+    pause
+)
+'''
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(bat)
+        self.status_var.set(f".bat скрипт сохранён: {path}")
 
 
 def main():

@@ -175,10 +175,8 @@ def run_ffmpeg(args, progress_callback=None, cancel_check=None, total_duration=0
                 sec = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
                 pct = min(int(sec / total_duration * 100), 100)
                 if pct <= last_pct and last_pct > 0:
-                    # skip duplicate progress
                     continue
                 last_pct = pct
-                # ETA from speed
                 eta_str = ""
                 sm = re.search(r"speed=\s*([\d.]+)x", line)
                 if sm and pct > 0:
@@ -187,10 +185,12 @@ def run_ffmpeg(args, progress_callback=None, cancel_check=None, total_duration=0
                         remaining_sec = (total_duration - sec) / speed
                         if remaining_sec > 0:
                             m_r, s_r = divmod(int(remaining_sec), 60)
-                            if m_r > 0:
-                                eta_str = f"{m_r}м {s_r}с"
-                            else:
-                                eta_str = f"{s_r}с"
+                            eta_str = f"{m_r}м {s_r}с" if m_r > 0 else f"{s_r}с"
                 progress_callback(pct, eta_str)
     proc.wait()
+    # Если ошибка — удаляем выходной файл (последний аргумент)
+    if proc.returncode != 0 and not was_cancelled:
+        out_file = args[-1] if args and not args[-1].startswith("-") else None
+        if out_file and os.path.exists(out_file):
+            os.remove(out_file)
     return proc.returncode, was_cancelled

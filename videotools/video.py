@@ -124,6 +124,16 @@ def format_size(size_bytes):
     return f"{size_bytes / (1024 * 1024):.1f} МБ"
 
 
+def is_valid_video(path, min_size_kb=100):
+    """Проверяет что файл существует, не пустой и содержит видео-поток."""
+    if not os.path.isfile(path):
+        return False
+    if os.path.getsize(path) < min_size_kb * 1024:
+        return False
+    info = get_info(path)
+    return info.get("width") is not None
+
+
 def estimate_size(input_path, preset="balanced"):
     """
     Грубая оценка размера выходного файла.
