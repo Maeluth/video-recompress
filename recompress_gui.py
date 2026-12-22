@@ -40,6 +40,8 @@ from videotools.recipes import list_recipes, save_recipe, delete_recipe, run_rec
 from videotools.updater import check_update, CURRENT_VERSION
 from videotools.reports import generate_report
 from videotools.upscale import upscale
+from videotools import neural, ai_tools, cloud_flf2v
+from videotools.motion import analyze_video, print_report
 
 WINDOW_TITLE = "Video Toolkit |\\T/| TieflingMori"
 WINDOW_SIZE = "780x700"
@@ -349,6 +351,7 @@ class App:
         fx_menu.add_command(label="Хромакей", command=lambda: self._switch_tab(14))
         fx_menu.add_command(label="Конструктор        Ctrl+4", command=lambda: self._switch_tab(15))
         fx_menu.add_command(label="Апскейл             Ctrl+9", command=lambda: self._switch_tab(16))
+        fx_menu.add_command(label="Нейро-восстановление", command=lambda: self._switch_tab(17))
         menubar.add_cascade(label="Эффекты", menu=fx_menu)
 
         export_menu = tk.Menu(menubar, tearoff=0)
@@ -401,6 +404,7 @@ class App:
         self._tab_chroma()
         self._tab_enhance()
         self._tab_upscale()
+        self._tab_neural()
 
         # Горячие клавиши
         self.root.bind("<Control-Key-1>", lambda e: self._switch_tab(0))
@@ -412,6 +416,7 @@ class App:
         self.root.bind("<Control-Key-7>", lambda e: self._switch_tab(7))
         self.root.bind("<Control-Key-8>", lambda e: self._switch_tab(6))
         self.root.bind("<Control-Key-9>", lambda e: self._switch_tab(16))
+        self.root.bind("<Control-Key-0>", lambda e: self._switch_tab(17))
 
         bottom = ttk.Frame(self.root, padding=(12, 4))
         bottom.pack(fill="x", side="bottom")
@@ -2511,6 +2516,255 @@ if {esc}ERRORLEVEL{esc}{esc} NEQ 0 (
         with open(path, "w", encoding="utf-8") as f:
             f.write(bat)
         self.status_var.set(f".bat скрипт сохранён: {path}")
+
+
+    # ==================================================================
+    # Tab 18: Нейро-восстановление (адаптивное: motion → ESRGAN → RIFE/облако)
+    # ==================================================================
+
+    def _tab_neural(self):
+        tab = ttk.Frame(self.notebook)
+        self.notebook.add(tab, text="Нейро")
+        tab.columnconfigure(0, weight=1)
+
+        self.nr_file = self._drop_entry(tab, 0, label="Видео/GIF:")
+
+        # Статус движков
+        eng = ttk.LabelFrame(tab, text="Локальные AI-движки", padding=6)
+        eng.grid(row=1, column=0, columnspan=3, sticky="ew", padx=12, pady=4)
+        self.nr_eng_lbl = ttk.Label(eng, text="", font=("Segoe UI", 9))
+        self.nr_eng_lbl.pack(side="left")
+        ttk.Button(eng, text="Скачать движки (~60 МБ)", command=self._nr_install_engines)\
+            .pack(side="right")
+        self._nr_refresh_engines()
+
+        # Параметры интерполяции
+        f1 = ttk.Frame(tab)
+        f1.grid(row=2, column=0, columnspan=3, sticky="w", padx=12, pady=2)
+        ttk.Label(f1, text="Интерполяция:").pack(side="left")
+        self.nr_factor = tk.StringVar(value="auto")
+        ttk.Combobox(f1, textvariable=self.nr_factor,
+                     values=["auto", "25", "48", "x2", "x4"], state="readonly", width=6).pack(side="left", padx=6)
+        ttk.Label(f1, text="(auto ~24fps; 25/48 = целевой fps; x2/x4 = множитель)").pack(side="left")
+
+        f2 = ttk.Frame(tab)
+        f2.grid(row=3, column=0, columnspan=3, sticky="w", padx=12, pady=2)
+        self.nr_enhance = tk.BooleanVar(value=True)
+        ttk.Checkbutton(f2, text="Покадровое улучшение (Real-ESRGAN)", variable=self.nr_enhance)\
+            .pack(side="left")
+        ttk.Label(f2, text=" x").pack(side="left", padx=(8, 0))
+        self.nr_escale = tk.StringVar(value="2")
+        ttk.Combobox(f2, textvariable=self.nr_escale, values=["2", "4"],
+                     state="readonly", width=4).pack(side="left", padx=2)
+
+        # Бюджет автоматики (умная маршрутизация цена/качество)
+        f3 = ttk.Frame(tab)
+        f3.grid(row=4, column=0, columnspan=3, sticky="w", padx=12, pady=4)
+        ttk.Label(f3, text="Автоматика:").pack(side="left")
+        self.nr_budget = tk.StringVar(value="balanced")
+        for val, lab in [("eco", "экономно (RIFE)"), ("balanced", "баланс"), ("max", "максимум качества")]:
+            ttk.Radiobutton(f3, text=lab, variable=self.nr_budget, value=val).pack(side="left", padx=4)
+        ttk.Label(f3, text="| клетка/морфинг → облако сегментами",
+                  font=("Segoe UI", 8), foreground="#888").pack(side="left", padx=6)
+
+        # ESRGAN: модель + сохранение деталей
+        f4 = ttk.Frame(tab)
+        f4.grid(row=5, column=0, columnspan=3, sticky="w", padx=12, pady=2)
+        ttk.Label(f4, text="Модель ESRGAN:").pack(side="left")
+        self.nr_emodel = tk.StringVar(value="realesr-animevideov3")
+        ttk.Combobox(f4, textvariable=self.nr_emodel,
+                     values=["realesr-animevideov3", "realesrgan-x4plus", "realesrgan-x4plus-anime"],
+                     state="readonly", width=22).pack(side="left", padx=6)
+        ttk.Label(f4, text="Сохранение оригинала:").pack(side="left", padx=(12, 0))
+        self.nr_keep = tk.IntVar(value=35)
+        ttk.Scale(f4, from_=0, to=80, variable=self.nr_keep, orient="horizontal", length=100,
+                  command=lambda v: self.nr_keep_lbl.configure(text=f"{int(float(v))}%")).pack(side="left", padx=4)
+        self.nr_keep_lbl = ttk.Label(f4, text="35%", width=4)
+        self.nr_keep_lbl.pack(side="left")
+
+        # Облачные настройки
+        cl = ttk.LabelFrame(tab, text="Облачная модель (свой API-ключ провайдера)", padding=6)
+        cl.grid(row=6, column=0, columnspan=3, sticky="ew", padx=12, pady=4)
+        cfg = cloud_flf2v.load_config()
+        crow = ttk.Frame(cl); crow.pack(fill="x")
+        ttk.Label(crow, text="Модель:").pack(side="left")
+        self.nr_model = tk.StringVar(value=cfg.get("model_id", "fal/wan-flf2v"))
+        model_names = [m["label"] for m in cloud_flf2v.catalog()]
+        model_ids = [m["id"] for m in cloud_flf2v.catalog()]
+        self.nr_model_combo = ttk.Combobox(crow, values=model_names, state="readonly", width=42)
+        if self.nr_model.get() in model_ids:
+            self.nr_model_combo.current(model_ids.index(self.nr_model.get()))
+        self.nr_model_combo.pack(side="left", padx=6)
+        self._nr_model_ids = model_ids
+
+        crow2 = ttk.Frame(cl); crow2.pack(fill="x", pady=(4, 0))
+        ttk.Label(crow2, text="API-ключ:").pack(side="left")
+        self.nr_key = tk.StringVar(value=cfg.get("api_key", ""))
+        ttk.Entry(crow2, textvariable=self.nr_key, show="*", width=40).pack(side="left", padx=6)
+        ttk.Button(crow2, text="Сохранить", command=self._nr_save_cfg).pack(side="left")
+        self.nr_key_status = ttk.Label(crow2, text="", font=("Segoe UI", 8))
+        self.nr_key_status.pack(side="left", padx=8)
+
+        crow3 = ttk.Frame(cl); crow3.pack(fill="x", pady=(4, 0))
+        ttk.Label(crow3, text="Промпт движения (опц.):").pack(side="left")
+        self.nr_prompt = tk.StringVar(value="")
+        ttk.Entry(crow3, textvariable=self.nr_prompt, width=50).pack(side="left", padx=6)
+
+        # Кнопки
+        bf = ttk.Frame(tab)
+        bf.grid(row=7, column=0, columnspan=3, pady=6, padx=12, sticky="w")
+        ttk.Button(bf, text="Только анализ движения", command=self._nr_analyze).pack(side="left")
+        ttk.Button(bf, text="Восстановить", command=self._nr_run).pack(side="left", padx=8)
+        ttk.Button(bf, text="Отмена",
+                   command=lambda: setattr(self, "cancel_flag", True)).pack(side="left", padx=8)
+
+        # Лог
+        self.nr_log = tk.Text(tab, height=8, width=70, font=("Consolas", 8),
+                              state="disabled")
+        self.nr_log.grid(row=8, column=0, columnspan=3, sticky="nsew", padx=12, pady=(4, 8))
+        tab.rowconfigure(8, weight=1)
+
+    # --- handlers ---
+
+    def _nr_refresh_engines(self):
+        st = ai_tools.engines_status()
+        e1 = "✅ ESRGAN" if st["esrgan"] else "❌ ESRGAN"
+        e2 = "✅ RIFE" if st["rife"] else "❌ RIFE"
+        self.nr_eng_lbl.configure(text=f"{e1}   {e2}   (Vulkan, работают на Intel/AMD/NVIDIA)")
+
+    def _nr_install_engines(self):
+        def target():
+            try:
+                if not ai_tools.has_esrgan():
+                    self.root.after(0, lambda: self.status_var.set("Скачивание Real-ESRGAN (~43 МБ)..."))
+                    ok = ai_tools.install_esrgan(progress_callback=self._progress,
+                                                 cancel_check=self._check_cancel)
+                    if not ok: raise Exception("ESRGAN: загрузка не удалась")
+                if not ai_tools.has_rife():
+                    import json
+                    hint = "RIFE"
+                    self.root.after(0, lambda: self.status_var.set(
+                        "Скачивание RIFE — первый раз может занять время (412 МБ), пока нет slim-архива..."))
+                    ok = ai_tools.install_rife(progress_callback=self._progress,
+                                               cancel_check=self._check_cancel)
+                    if not ok: raise Exception("RIFE: загрузка не удалась")
+                self.root.after(0, self._nr_refresh_engines)
+                self.root.after(0, lambda: self.status_var.set("AI-движки установлены."))
+            except Exception as ex:
+                self._error(str(ex))
+        self._run_in_thread(target)
+
+    def _nr_save_cfg(self):
+        idx = self.nr_model_combo.current()
+        model_id = self._nr_model_ids[idx] if 0 <= idx < len(self._nr_model_ids) else "fal/wan-flf2v"
+        provider = cloud_flf2v.get_model_info(model_id)["provider"]
+        cloud_flf2v.save_config({"provider": provider,
+                                 "api_key": self.nr_key.get().strip(),
+                                 "model_id": model_id})
+        self.nr_key_status.configure(
+            text="ключ сохранён ✓" if self.nr_key.get().strip() else "без ключа облако выключено",
+            foreground="#1a7a1a" if self.nr_key.get().strip() else "#cc6600")
+
+    def _nr_log_line(self, msg):
+        self.root.after(0, lambda m=msg:
+            (self.nr_log.configure(state="normal"),
+             self.nr_log.insert("end", m + "\n"),
+             self.nr_log.see("end"),
+             self.nr_log.configure(state="disabled")))
+
+    def _nr_analyze(self):
+        path = self.nr_file.get().strip()
+        if not os.path.isfile(path):
+            messagebox.showwarning("Файл", "Выберите видео/GIF"); return
+
+        def target():
+            try:
+                from videotools.motion import plan_routing
+                self._nr_log_line("=== Анализ движения ===")
+                res = analyze_video(path,
+                                    progress_callback=lambda p, m: self._progress(min(p, 95), m),
+                                    cancel_check=self._check_cancel)
+                if not res:
+                    self._nr_log_line("Анализ не дал данных (пустой источник?)"); return
+                for line in print_report(res).split("\n"):
+                    self._nr_log_line(line)
+                # план маршрутизации
+                factor_sel = self.nr_factor.get()
+                if factor_sel.startswith("x"):
+                    f_hint = int(factor_sel[1:])
+                elif factor_sel.isdigit():
+                    f_hint = max(2, int(int(factor_sel) / 6))
+                else:
+                    f_hint = 4
+                cloud_ready = cloud_flf2v.is_configured()
+                acts, segs, ncloud = plan_routing(res, budget=self.nr_budget.get(),
+                                                  cloud_ready=cloud_ready,
+                                                  factor=f_hint)
+                from collections import Counter
+                cnt = Counter(acts.values())
+                self._nr_log_line("")
+                self._nr_log_line(f"План (бюджет: {self.nr_budget.get()}):")
+                self._nr_log_line(f"  RIFE: {cnt.get('rife', 0)} пар | "
+                                  f"дубли: {cnt.get('dup', 0)} | "
+                                  f"облако: {cnt.get('cloud', 0)} пар "
+                                  f"= {len(segs)} сегмент(а/ов)")
+                if segs:
+                    idx = self.nr_model_combo.current()
+                    mid = self._nr_model_ids[idx] if 0 <= idx < len(self._nr_model_ids) else "fal/wan-flf2v"
+                    cost = cloud_flf2v.estimate_cost(mid, len(segs))
+                    self._nr_log_line(f"  Оценка стоимости облака: ≈ ${cost} "
+                                      f"(модель {mid})")
+                self.root.after(0, lambda: self.progress.configure(value=100))
+                self.root.after(0, lambda: self.status_var.set("Анализ готов"))
+            except Exception as ex:
+                self._error(str(ex))
+        self._run_in_thread(target)
+
+    def _nr_run(self):
+        path = self.nr_file.get().strip()
+        if not os.path.isfile(path):
+            messagebox.showwarning("Файл", "Выберите видео/GIF"); return
+        before = os.path.getsize(path)
+        factor_sel = self.nr_factor.get()
+        kwargs = {}
+        if factor_sel.startswith("x"):
+            kwargs["interp_factor"] = int(factor_sel[1:])
+        elif factor_sel.isdigit():
+            kwargs["target_fps"] = int(factor_sel)
+
+        def target():
+            try:
+                idx = self.nr_model_combo.current()
+                model_id = self._nr_model_ids[idx] if 0 <= idx < len(self._nr_model_ids) else None
+                # актуализируем конфиг перед запуском
+                if model_id:
+                    cloud_flf2v.save_config({
+                        "provider": cloud_flf2v.get_model_info(model_id)["provider"],
+                        "api_key": self.nr_key.get().strip(),
+                        "model_id": model_id,
+                    })
+                out, report = neural.neural_restore(
+                    path,
+                    target_fps=None,
+                    enhance=self.nr_enhance.get(),
+                    esrgan_scale=int(self.nr_escale.get() or 2),
+                    esrgan_model=self.nr_emodel.get(),
+                    detail_keep=self.nr_keep.get(),
+                    budget=self.nr_budget.get(),
+                    max_cloud_segments=6,
+                    prompt=self.nr_prompt.get().strip(),
+                    on_log=self._nr_log_line,
+                    progress_callback=self._progress,
+                    cancel_check=self._check_cancel,
+                    **kwargs,
+                )
+                if out is None:
+                    self.root.after(0, lambda: self.status_var.set("Отменено")); return
+                self._nr_log_line(f"Отчёт: {report}")
+                self._done(before, os.path.getsize(out), out)
+            except Exception as ex:
+                self._error(str(ex))
+        self._run_in_thread(target)
 
 
 def main():

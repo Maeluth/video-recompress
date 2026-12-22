@@ -20,6 +20,7 @@ from videotools.audio import process_audio
 from videotools.stabilize import stabilize
 from videotools.geometry import reverse, rotate, flip, resize
 from videotools.enhance import enhance
+from videotools.neural import neural_restore
 
 
 def progress(pct, _msg=None):
@@ -190,6 +191,37 @@ def cmd_enhance(args):
         print(f"Файл: {out}")
 
 
+def cmd_neural(args):
+    before = os.path.getsize(args.input)
+    kwargs = {}
+    if args.fps:
+        kwargs["target_fps"] = args.fps
+    if args.factor:
+        kwargs["interp_factor"] = args.factor
+
+    def prog2(pct, eta=""):
+        print(f"\r  {pct}% {eta}", end="", flush=True)
+
+    out, report = neural_restore(
+        args.input, output_path=args.output,
+        enhance=not args.no_esrgan,
+        pre_denoise=not args.no_pre,
+        esrgan_scale=args.scale, esrgan_model=args.model,
+        detail_keep=args.keep,
+        budget=args.budget,
+        prompt=args.prompt,
+        on_log=lambda m: None,
+        progress_callback=prog2,
+        **kwargs,
+    )
+    print()
+    if out:
+        after = os.path.getsize(out)
+        print(f"{format_size(before)} -> {format_size(after)}")
+        print(f"Файл: {out}")
+        print(f"Отчёт: {report}")
+
+
 def cmd_diagnose(args):
     print(diagnose(args.input))
 
@@ -313,6 +345,20 @@ def main():
                     choices=["archive","high","balanced","small","tiny"])
     en.add_argument("-o", "--output")
 
+    # neural
+    nr = sub.add_parser("neural", help="Нейро-восстановление (RIFE/ESRGAN/cloud)")
+    nr.add_argument("input")
+    nr.add_argument("--fps", type=int, default=None, help="Целевой fps (25/48)")
+    nr.add_argument("--factor", type=int, default=None, help="Множитель (x2/x4)")
+    nr.add_argument("--budget", choices=["eco", "balanced", "max"], default="balanced")
+    nr.add_argument("--no-esrgan", action="store_true", help="Без POST ESRGAN")
+    nr.add_argument("--no-pre", action="store_true", help="Без PRE денойза")
+    nr.add_argument("--scale", type=int, default=2, help="ESRGAN масштаб (2/4)")
+    nr.add_argument("--model", default="realesrgan-x4plus", help="Модель ESRGAN")
+    nr.add_argument("--keep", type=int, default=40, help="%% оригинала в blend (0-100)")
+    nr.add_argument("--prompt", default="", help="Промпт для облачных сегментов")
+    nr.add_argument("-o", "--output")
+
     args = parser.parse_args()
 
     if not args.command:
@@ -324,6 +370,7 @@ def main():
          "filters": cmd_filters, "convert": cmd_convert,
          "extract-audio": cmd_extract_audio, "watermark": cmd_watermark,
          "diagnose": cmd_diagnose, "audio": cmd_audio,
+         "enhance": cmd_enhance, "neural": cmd_neural,
          "stabilize": cmd_stabilize,
          "reverse": cmd_reverse, "rotate": cmd_rotate,
          "flip": cmd_flip, "resize": cmd_resize,

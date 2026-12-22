@@ -16,8 +16,8 @@ def get_info(path):
             ffprobe, "-v", "error",
             "-select_streams", "v:0",
             "-show_entries",
-            "stream=width,height,r_frame_rate,duration,codec_name,"
-            "bit_rate,profile,has_b_frames,nb_frames",
+            "stream=width,height,r_frame_rate,avg_frame_rate,duration,"
+            "codec_name,bit_rate,profile,has_b_frames,nb_frames",
             "-of", "default=noprint_wrappers=1",
             path,
         ]
@@ -46,12 +46,21 @@ def get_info(path):
             if m:
                 info["bit_rate"] = str(int(m.group(1)) * 1000)
 
-    fps = "?"
-    if "r_frame_rate" in info:
-        parts = info["r_frame_rate"].split("/")
-        if len(parts) == 2 and int(parts[1]) > 0:
-            fps = f"{int(parts[0]) / int(parts[1]):.0f}"
-    info["fps"] = fps
+    def _parse_rate(s):
+        try:
+            a, b = str(s).split("/")
+            return int(a) / int(b) if int(b) else 0.0
+        except Exception:
+            return 0.0
+
+    r_rate = _parse_rate(info.get("r_frame_rate", ""))
+    a_rate = _parse_rate(info.get("avg_frame_rate", ""))
+    # VFR: r_frame_rate — это теймбейс, а не реальные fps.
+    # Если они расходятся >25% — доверяем avg_frame_rate.
+    vfr = bool(a_rate and r_rate and abs(r_rate - a_rate) / a_rate > 0.25)
+    fps = a_rate if (a_rate and (vfr or not r_rate)) else r_rate
+    info["vfr"] = "1" if vfr else "0"
+    info["fps"] = f"{fps:.2f}" if fps else "?"
     return info
 
 

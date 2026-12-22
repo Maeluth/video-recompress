@@ -1,0 +1,21 @@
+# build artifacts
+build/
+dist/
+*.spec
+
+# runtime data
+ai_engines/
+vt_presets.json
+vt_recipes.json
+ai_cloud.json
+test_out/
+_old_desktop_copies/
+
+# temp/media
+*.zip
+*.npy
+*.mp4
+*.gif
+*.png
+*.pyc
+__pycache__/
