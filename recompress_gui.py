@@ -2555,6 +2555,10 @@ if {esc}ERRORLEVEL{esc}{esc} NEQ 0 (
         self.nr_ease = tk.BooleanVar(value=True)
         ttk.Checkbutton(f2, text="Живое движение (сплайн скорости)", variable=self.nr_ease)\
             .pack(side="left", padx=(14, 0))
+        ttk.Label(f2, text="охват:").pack(side="left", padx=(6, 2))
+        self.nr_espan = tk.StringVar(value="2")
+        ttk.Combobox(f2, textvariable=self.nr_espan,
+                     values=["1", "2", "3"], state="readonly", width=3).pack(side="left")
         ttk.Label(f2, text=" x").pack(side="left", padx=(8, 0))
         self.nr_escale = tk.StringVar(value="2")
         ttk.Combobox(f2, textvariable=self.nr_escale, values=["2", "4"],
@@ -2756,6 +2760,7 @@ if {esc}ERRORLEVEL{esc}{esc} NEQ 0 (
                     budget=self.nr_budget.get(),
                     max_cloud_segments=6,
                     easing=self.nr_ease.get(),
+                    ease_span=int(self.nr_espan.get()),
                     prompt=self.nr_prompt.get().strip(),
                     on_log=self._nr_log_line,
                     progress_callback=self._progress,
