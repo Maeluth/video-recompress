@@ -157,7 +157,7 @@ def _flow_metrics(a, b):
             vals, counts = np.unique(blk, return_counts=True)
             vecs.append(offs[int(vals[counts.argmax()])])
     if not vecs:
-        return 0.0, 1.0, False
+        return 0.0, 1.0, False, 0.0, 0.0
     v = np.array(vecs, dtype=np.float32)
     mags = np.hypot(v[:, 0], v[:, 1])
     mag = float(np.median(mags))
@@ -165,10 +165,13 @@ def _flow_metrics(a, b):
     fast = bool((mags >= edge).mean() > 0.5)
     moving = mags > 0.5
     if moving.sum() < max(3, len(mags) * 0.2):
-        return mag, 1.0, fast
+        return mag, 1.0, fast, 0.0, 0.0
     ang = np.arctan2(v[moving, 1], v[moving, 0])
     coh = float(np.hypot(np.cos(ang).mean(), np.sin(ang).mean()))
-    return mag, coh, fast
+    # средняя ВЕКТОРНАЯ скорость (для сплайна траектории)
+    vx = float(v[moving, 0].mean())
+    vy = float(v[moving, 1].mean())
+    return mag, coh, fast, vx, vy
 
 
 # ---------------------------------------------------------------------------
@@ -223,14 +226,16 @@ def _analyze_flow(path, progress_callback, cancel_check, times=None):
                 # масштаб времени: относительно медианного интервала
                 tsc = (dt_med / dt) if (dt_med and dt > 0) else 1.0
                 if diff < T_STATIC_DIFF:
-                    mag, coh, fast = 0.0, 1.0, False
+                    mag, coh, fast, vx, vy = 0.0, 1.0, False, 0.0, 0.0
                 else:
-                    mag, coh, fast = _flow_metrics(prev, fr)
+                    mag, coh, fast, vx, vy = _flow_metrics(prev, fr)
                 results.append({
                     "pair": pair,
                     "diff_avg": round(diff, 2),
                     "mag": round(mag, 2),
                     "mag_s": round(mag / max(dt, 0.01), 1),   # px/с на 128-шкале
+                    "vx": round(vx, 2),
+                    "vy": round(vy, 2),
                     "coherence": round(coh, 2),
                     "periodic": round(per, 2),
                     "fast": fast,

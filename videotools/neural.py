@@ -193,20 +193,97 @@ def _cloud_segment(frames, seg_start, seg_end, pair_frames, out_dir, prompt,
 
 
 # ---------------------------------------------------------------------------
+# «Живое движение»: arc-length ремэппинг таймстепов (сплайн скорости)
+# ---------------------------------------------------------------------------
+
+def _easing_map(analysis, pair_dt, pair_frames_fn):
+    """
+    «Живое движение» через Catmull-Rom по позициям ключей.
+
+    Позиция ключа k: P_k = cumsum(vx, vy) (средний вектор потока).
+    Catmull-Rom даёт C1-траекторию: на разворотах касательная ~0
+    (торможение->остановка->разгон), на пиках — лёгкий overshoot.
+    Фантому на времени tau ставится таймстеп f = проекция P(tau) на хорду
+    пары — то есть ГДЕ объект должен быть, а не «линейно между».
+    Результат: slow-in/slow-out сами, без каскадов и гостинга.
+    """
+    try:
+        import numpy as np
+    except ImportError:
+        return {}
+    n = len(analysis)
+    if n < 5:
+        return {}
+
+    vx = np.array([float(r.get("vx", 0.0)) for r in analysis])
+    vy = np.array([float(r.get("vy", 0.0)) for r in analysis])
+    dt = np.array([pair_dt.get(r["pair"], 0.145) for r in analysis])
+    dt[dt <= 0] = float(np.median(dt))
+
+    Px = np.concatenate([[0.0], np.cumsum(vx)])   # позиции ключей 0..n
+    Py = np.concatenate([[0.0], np.cumsum(vy)])
+    tk = np.concatenate([[0.0], np.cumsum(dt)])
+    if tk[-1] <= 0:
+        return {}
+
+    def cr(p0, p1, p2, p3, s):
+        s2, s3 = s * s, s * s * s
+        return 0.5 * ((2 * p1) + (-p0 + p2) * s
+                      + (2 * p0 - 5 * p1 + 4 * p2 - p3) * s2
+                      + (-p0 + 3 * p1 - 3 * p2 + p3) * s3)
+
+    out = {}
+    for r in analysis:
+        i = r["pair"]
+        cnt = pair_frames_fn(i) - 1
+        if cnt <= 0 or i + 1 >= len(tk):
+            continue
+        # соседние ключи (края дублируем)
+        i0, i1 = max(i - 1, 0), i
+        i2, i3 = min(i + 1, n), min(i + 2, n)
+        a, b = float(tk[i]), float(tk[i + 1])
+        ax, ay = float(Px[i]), float(Py[i])
+        dx, dy = float(Px[i + 1]) - ax, float(Py[i + 1]) - ay
+        den = dx * dx + dy * dy
+        if den < 1e-6:
+            continue
+        # нормализованные касательные через dt (CR в «индексном» времени)
+        ts = []
+        for j in range(cnt):
+            s = (j + 1) / (cnt + 1)
+            px = cr(Px[i0], Px[i1], Px[i2], Px[i3], s)
+            py = cr(Py[i0], Py[i1], Py[i2], Py[i3], s)
+            f = ((px - ax) * dx + (py - ay) * dy) / den
+            ts.append(min(0.96, max(0.04, float(f))))
+        out[i] = ts
+    return out
+
+
+# ---------------------------------------------------------------------------
 # RIFE: нативные таймстепы (без каскада синтез->синтез)
 # ---------------------------------------------------------------------------
 
-def _rife_between(frame_a, frame_b, n_mids, workdir, tag):
+def _rife_between(frame_a, frame_b, n_mids, workdir, tag, ts=None):
+    """
+    n_mids промежуточных кадров, каждый предсказан напрямую из РЕАЛЬНОЙ
+    пары. ts — явные таймстепы («живое движение»), иначе равномерные.
+    """
     n = int(n_mids)
     if n <= 0:
         return []
+    if ts is None or len(ts) != n:
+        ts = [(j + 1) / (n + 1) for j in range(n)]
     out = []
     try:
-        for j in range(n):
-            t = (j + 1) / (n + 1)
+        prev_t, prev_path = None, None
+        for j, t in enumerate(ts):
             mid = os.path.join(workdir, f"rf_{tag}_{j}.png")
-            ai_tools.rife_pair(frame_a, frame_b, mid, t=t)
+            if prev_t is not None and abs(t - prev_t) < 0.015:
+                shutil.copy2(prev_path, mid)   # почти одинаковый шаг — бережём GPU
+            else:
+                ai_tools.rife_pair(frame_a, frame_b, mid, t=t)
             out.append(mid)
+            prev_t, prev_path = t, mid
         return out
     except Exception:
         for p in out:
@@ -230,6 +307,7 @@ def neural_restore(input_path, output_path=None,
                    cloud_segment_pairs=4,
                    prompt="",
                    polish=True,
+                   easing=True,               # «живое движение» (сплайн скорости)
                    on_log=None,
                    progress_callback=None,
                    cancel_check=None):
@@ -293,6 +371,16 @@ def neural_restore(input_path, output_path=None,
             if dt > 0:
                 return max(1, min(int(round(dt * out_fps)), 16))
             return int(round(out_fps / src_fps)) if src_fps else factor
+
+        # карта «живого движения» (если возможно)
+        ease_ts = {}
+        if easing and out_fps > src_fps * 1.15:
+            try:
+                ease_ts = _easing_map(analysis, pair_dt, pair_frames)
+                if ease_ts:
+                    log(f"Живое движение: таймстепы по сплайну скорости ({len(ease_ts)} пар)")
+            except Exception as e:
+                log(f"[!] easing выключен: {e}")
 
         # 3. PRE: лёгкий временной денойз (помогает потоку RIFE)
         frames = raw
@@ -376,7 +464,8 @@ def neural_restore(input_path, output_path=None,
                     return None, True
 
             mids = _rife_between(frames[i], frames[i + 1],
-                                 pair_frames(i) - 1, workdir, str(i))
+                                 pair_frames(i) - 1, workdir, str(i),
+                                 ts=ease_ts.get(i))
             if mids is None:
                 for _ in range(pair_frames(i) - 1):
                     emit(frames[i])

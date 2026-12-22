@@ -209,6 +209,7 @@ def cmd_neural(args):
         esrgan_scale=args.scale, esrgan_model=args.model,
         detail_keep=args.keep,
         budget=args.budget,
+        easing=not args.no_easing,
         prompt=args.prompt,
         on_log=lambda m: None,
         progress_callback=prog2,
@@ -355,7 +356,9 @@ def main():
     nr.add_argument("--no-pre", action="store_true", help="Без PRE денойза")
     nr.add_argument("--scale", type=int, default=2, help="ESRGAN масштаб (2/4)")
     nr.add_argument("--model", default="realesrgan-x4plus", help="Модель ESRGAN")
-    nr.add_argument("--keep", type=int, default=40, help="%% оригинала в blend (0-100)")
+    nr.add_argument("--keep", type=int, default=40, help="% оригинала в blend (0-100)")
+    nr.add_argument("--no-easing", action="store_true",
+                    help="выключить «живое движение» (равномерные таймстепы)")
     nr.add_argument("--prompt", default="", help="Промпт для облачных сегментов")
     nr.add_argument("-o", "--output")
 
