@@ -1,0 +1,455 @@
+"""Нейро-восстановление: адаптивный конвейер (v3, pre/post-архитектура).
+
+Порядок и зачем:
+1. Распаковка кадров (passthrough, VFR-честно)
+2. Анализ движения: static/object/pan/grid/global/cut (+ dt каждой пары)
+3. PRE — лёгкий временной денойз (atadenoise/deband): шум путает поток
+   RIFE; чистим дилер-шум ДО интерполяции, без галлюцинаций
+4. Интерполяция по маршруту: RIFE нативными таймстепами (каждый фантом
+   предсказан из РЕАЛЬНОЙ пары — никакого каскада синтез->синтез),
+   cloud-сегменты для grid/global, дубли для static/cut
+5. POST — основной ESRGAN по ВСЕМ финальным кадрам (единый вид у
+   оригиналов и фантомов) + blend с апскейлом оригинала (detail_keep)
+6. Полишинг: deband + мягкий unsharp
+7. Сборка (dt-планирование сохраняет темп VFR) + отчёт
+"""
+
+import os
+import subprocess
+import tempfile
+import shutil
+
+from .ffmpeg import find_ffmpeg
+from .video import get_info
+from .motion import analyze_video, print_report, plan_routing
+from . import ai_tools
+from . import cloud_flf2v
+
+
+# ---------------------------------------------------------------------------
+# базовые шаги
+# ---------------------------------------------------------------------------
+
+def extract_frames(input_path, out_dir):
+    """-fps_mode passthrough: ровно один PNG на реальный кадр (VFR-safe)."""
+    os.makedirs(out_dir, exist_ok=True)
+    ffmpeg = find_ffmpeg()
+    cmd = [ffmpeg, "-hide_banner", "-y", "-loglevel", "error", "-i", input_path,
+           "-fps_mode", "passthrough",
+           "-pix_fmt", "rgb24", os.path.join(out_dir, "frame_%04d.png")]
+    p = subprocess.run(cmd, capture_output=True, text=True,
+                       encoding="utf-8", errors="replace")
+    if p.returncode != 0:
+        raise RuntimeError(f"Распаковка кадров: {p.stderr[:400]}")
+    return sorted(f for f in os.listdir(out_dir) if f.endswith(".png"))
+
+
+def assemble_frames(frames_dir, output_path, fps, pattern="frame_%04d.png",
+                    crf=16):
+    out_parent = os.path.dirname(os.path.abspath(output_path))
+    os.makedirs(out_parent or ".", exist_ok=True)
+    ffmpeg = find_ffmpeg()
+    cmd = [ffmpeg, "-hide_banner", "-y", "-loglevel", "error",
+           "-framerate", f"{fps:.4f}",
+           "-i", os.path.join(frames_dir, pattern),
+           "-c:v", "libx264", "-crf", str(crf), "-preset", "medium",
+           "-pix_fmt", "yuv420p", "-movflags", "+faststart", output_path]
+    p = subprocess.run(cmd, capture_output=True, text=True,
+                       encoding="utf-8", errors="replace")
+    if p.returncode != 0:
+        raise RuntimeError(f"Сборка: {p.stderr[:400]}")
+    return output_path
+
+
+def _frame_paths(d):
+    return sorted(os.path.join(d, f) for f in os.listdir(d) if f.endswith(".png"))
+
+
+# ---------------------------------------------------------------------------
+# PRE: лёгкий временной денойз (для чистого входа RIFE)
+# ---------------------------------------------------------------------------
+
+def _light_temporal(frames_dir, workdir):
+    """atadenoise + deband без изменения размера. Шум гиф-палитры -> фон
+    стабилен для оптического потока."""
+    out = os.path.join(workdir, "pre")
+    os.makedirs(out, exist_ok=True)
+    ff = find_ffmpeg()
+    r = subprocess.run(
+        [ff, "-hide_banner", "-y", "-loglevel", "error",
+         "-framerate", "100", "-i", os.path.join(frames_dir, "frame_%04d.png"),
+         "-vf", ("atadenoise=0a=0.015:0b=0.03:1a=0.015:1b=0.03:2a=0.015:2b=0.03,"
+                 "deband=1thr=0.02:2thr=0.03:3thr=0.03:4thr=0.03"),
+         os.path.join(out, "frame_%04d.png")],
+        capture_output=True, text=True, encoding="utf-8", errors="replace")
+    if r.returncode != 0 or not os.listdir(out):
+        return _frame_paths(frames_dir), "pre-денойз не удался"
+    return _frame_paths(out), ""
+
+
+# ---------------------------------------------------------------------------
+# POST: основной ESRGAN по финальным кадрам (с повышением разрешения)
+# ---------------------------------------------------------------------------
+
+def _esrgan_post(frames_dir, workdir, scale, model, detail_keep, tag="post"):
+    """
+    ESRGAN x{scale} по всем кадрам. Если detail_keep>0 — бленд с
+    ланцовским апскейлом оригинала (сохраняет полупрозрачные детали,
+    галлюцинации модели не доминируют). Результат в РАЗРЕШЕНИИ scale.
+    """
+    enh_dir = os.path.join(workdir, f"esr_{tag}")
+    try:
+        ai_tools.run_esrgan(frames_dir, enh_dir, scale=scale, model=model)
+    except Exception as e:
+        return None, f"ESRGAN: {e}"
+
+    ff = find_ffmpeg()
+    if detail_keep <= 0:
+        return _frame_paths(enh_dir), ""
+
+    # апскейл оригинала ланцовсом под размер ESRGAN
+    up = os.path.join(workdir, f"up_{tag}")
+    os.makedirs(up, exist_ok=True)
+    r = subprocess.run(
+        [ff, "-hide_banner", "-y", "-loglevel", "error",
+         "-framerate", "100", "-i", os.path.join(frames_dir, "frame_%04d.png"),
+         "-vf", f"scale=iw*{scale}:ih*{scale}:flags=lanczos",
+         os.path.join(up, "frame_%04d.png")],
+        capture_output=True, text=True, encoding="utf-8", errors="replace")
+    if r.returncode != 0 or not os.listdir(up):
+        return _frame_paths(enh_dir), "blend-апскейл не удался, чистый ESRGAN"
+
+    k = detail_keep / 100.0
+    out = os.path.join(workdir, f"blend_{tag}")
+    os.makedirs(out, exist_ok=True)
+    expr = f"A*{1 - k:.3f}+B*{k:.3f}"
+    r = subprocess.run(
+        [ff, "-hide_banner", "-y", "-loglevel", "error",
+         "-framerate", "100", "-i", os.path.join(enh_dir, "realesrgan_%04d.png"),
+         "-framerate", "100", "-i", os.path.join(up, "frame_%04d.png"),
+         "-filter_complex", f"[0:v][1:v]blend=all_expr='{expr}'",
+         os.path.join(out, "frame_%04d.png")],
+        capture_output=True, text=True, encoding="utf-8", errors="replace")
+    if r.returncode != 0 or not os.listdir(out):
+        # вероятно другое именование выхода ESRGAN — пробуем frame_%04d
+        r2 = subprocess.run(
+            [ff, "-hide_banner", "-y", "-loglevel", "error",
+             "-framerate", "100", "-i", os.path.join(enh_dir, "frame_%04d.png"),
+             "-framerate", "100", "-i", os.path.join(up, "frame_%04d.png"),
+             "-filter_complex", f"[0:v][1:v]blend=all_expr='{expr}'",
+             os.path.join(out, "frame_%04d.png")],
+            capture_output=True, text=True, encoding="utf-8", errors="replace")
+        if r2.returncode != 0 or not os.listdir(out):
+            return _frame_paths(enh_dir), "blend не удался, чистый ESRGAN"
+    return _frame_paths(out), ""
+
+
+# ---------------------------------------------------------------------------
+# Облако на сегмент
+# ---------------------------------------------------------------------------
+
+def _cloud_segment(frames, seg_start, seg_end, pair_frames, out_dir, prompt,
+                   progress_cb, cancel_check):
+    f0 = frames[seg_start]
+    f1 = frames[seg_end + 1]
+    n_between = sum(pair_frames(p) for p in range(seg_start, seg_end + 1)) - 1
+    if n_between < 1:
+        return []
+    mp4 = cloud_flf2v.generate_between(f0, f1, prompt=prompt,
+                                       num_frames=max(9, min(81, n_between + 2)),
+                                       progress_callback=progress_cb,
+                                       cancel_check=cancel_check)
+    if not mp4:
+        return None
+    tmp = tempfile.mkdtemp(prefix="cseg_")
+    try:
+        ff = find_ffmpeg()
+        info = get_info(mp4)
+        dur = float(info.get("duration", 1)) or 1
+        fps = max(1, round(n_between / dur))
+        subprocess.run([ff, "-hide_banner", "-y", "-loglevel", "error",
+                        "-i", mp4, "-vf", f"fps={fps}",
+                        os.path.join(tmp, "cf_%04d.png")], capture_output=True)
+        got = _frame_paths(tmp)
+        usable = got[1:-1] if len(got) > 2 else got
+        if not usable:
+            return None
+        os.makedirs(out_dir, exist_ok=True)
+        picked = []
+        m = len(usable)
+        for i in range(n_between):
+            j = int(round(i * (m - 1) / max(1, n_between - 1))) if n_between > 1 else m // 2
+            picked.append(usable[min(j, m - 1)])
+        outs = []
+        for i, p_ in enumerate(picked, 1):
+            dst = os.path.join(out_dir, f"cs_{seg_start}_{i:03d}.png")
+            shutil.copy2(p_, dst)
+            outs.append(dst)
+        return outs
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+        if os.path.exists(mp4):
+            os.remove(mp4)
+
+
+# ---------------------------------------------------------------------------
+# RIFE: нативные таймстепы (без каскада синтез->синтез)
+# ---------------------------------------------------------------------------
+
+def _rife_between(frame_a, frame_b, n_mids, workdir, tag):
+    n = int(n_mids)
+    if n <= 0:
+        return []
+    out = []
+    try:
+        for j in range(n):
+            t = (j + 1) / (n + 1)
+            mid = os.path.join(workdir, f"rf_{tag}_{j}.png")
+            ai_tools.rife_pair(frame_a, frame_b, mid, t=t)
+            out.append(mid)
+        return out
+    except Exception:
+        for p in out:
+            try: os.remove(p)
+            except OSError: pass
+        return None
+
+
+# ---------------------------------------------------------------------------
+# Главный вход
+# ---------------------------------------------------------------------------
+
+def neural_restore(input_path, output_path=None,
+                   interp_factor=None, target_fps=None,
+                   enhance=True,                 # POST ESRGAN
+                   pre_denoise=True,             # PRE лёгкий временной денойз
+                   esrgan_scale=2, esrgan_model="realesr-animevideov3",
+                   detail_keep=40,
+                   budget="balanced",
+                   max_cloud_segments=6,
+                   cloud_segment_pairs=4,
+                   prompt="",
+                   polish=True,
+                   on_log=None,
+                   progress_callback=None,
+                   cancel_check=None):
+    if not os.path.isfile(input_path):
+        raise FileNotFoundError(input_path)
+    if not output_path:
+        base, _ = os.path.splitext(input_path)
+        output_path = base + "_neural.mp4"
+
+    def log(m):
+        if on_log:
+            on_log(m)
+
+    def prog(p, m=""):
+        if progress_callback:
+            progress_callback(p, m)
+
+    engines = ai_tools.engines_status()
+    cloud_ready = cloud_flf2v.is_configured()
+
+    info = get_info(input_path)
+    src_fps = float(info.get("fps") or 30) or 30
+    src_w = int(info.get("width") or 0)
+
+    if interp_factor:
+        factor = max(1, int(interp_factor))
+    elif target_fps:
+        factor = max(1, round(target_fps / src_fps))
+    else:
+        factor = max(1, min(4, round(24 / src_fps)))
+    factor = 1 if factor <= 1 else (2 if factor <= 2 else 4 if factor <= 4 else 8)
+
+    workdir = tempfile.mkdtemp(prefix="neural_")
+    try:
+        # 1. кадры
+        prog(2, "Извлечение кадров...")
+        frames_dir = os.path.join(workdir, "frames")
+        extract_frames(input_path, frames_dir)
+        raw = _frame_paths(frames_dir)
+        log(f"Кадров: {len(raw)} @ {src_fps:.1f} fps"
+            + (" (VFR)" if info.get("vfr") == "1" else ""))
+        if not raw:
+            raise RuntimeError("Нет кадров")
+
+        # 2. анализ
+        prog(6, "Анализ движения...")
+        analysis = analyze_video(input_path,
+                                 progress_callback=lambda p, m: prog(6 + p * 0.14, m),
+                                 cancel_check=cancel_check)
+        if cancel_check and cancel_check():
+            return None, True
+        log(print_report(analysis))
+
+        # dt-планирование (VFR-честное)
+        has_dt = bool(analysis) and float(analysis[0].get("dt") or 0) > 0
+        out_fps = float(target_fps or (25 if has_dt else src_fps * factor))
+        pair_dt = {r["pair"]: r.get("dt", 0.0) for r in analysis}
+
+        def pair_frames(i):
+            dt = pair_dt.get(i, 0.0)
+            if dt > 0:
+                return max(1, min(int(round(dt * out_fps)), 16))
+            return int(round(out_fps / src_fps)) if src_fps else factor
+
+        # 3. PRE: лёгкий временной денойз (помогает потоку RIFE)
+        frames = raw
+        if pre_denoise:
+            prog(20, "PRE: временной денойз...")
+            frames, w = _light_temporal(frames_dir, workdir)
+            if w:
+                log("[!] " + w)
+
+        # 4. маршрутизация
+        actions, segments, ncloud = plan_routing(
+            analysis, budget=budget, cloud_ready=cloud_ready,
+            max_segments=max_cloud_segments,
+            cloud_segment_pairs=cloud_segment_pairs, factor=factor)
+        seg_map = {}
+        for (a, b) in segments:
+            for p in range(a, b + 1):
+                seg_map[p] = (a, b)
+        if budget != "eco":
+            log(f"Облако: {ncloud} сегмент(ов)"
+                if cloud_ready else "Облако: не настроен (ключ) -> всё локально")
+
+        # 5. интерполяция
+        out_dir = os.path.join(workdir, "out")
+        os.makedirs(out_dir, exist_ok=True)
+
+        def emit(src):
+            nonlocal idx
+            shutil.copy2(src, os.path.join(out_dir, f"frame_{idx:04d}.png"))
+            idx += 1
+
+        n = len(frames)
+        need_interp = out_fps > src_fps * 1.15
+        if need_interp and not engines["rife"]:
+            log("[!] RIFE не установлен — вставки будут дубликатами")
+
+        i = 0
+        idx = 1  # ffmpeg image2 по умолчанию читает с 1 — нумеруем так же
+        covered_until = -1
+        seg_failed = set()
+        cloud_done = 0
+        rife_calls = 0
+
+        while i < n:
+            if cancel_check and cancel_check():
+                return None, True
+            if i > covered_until:
+                emit(frames[i])
+            if i == n - 1 or not need_interp or i <= covered_until:
+                i += 1
+                continue
+
+            act = actions.get(i, "rife")
+            base_pct = 28 + (i / n) * 55
+
+            def _cp(p, m=""):
+                prog(min(base_pct + p * 0.25, 90), m)
+
+            if act == "dup":
+                for _ in range(pair_frames(i) - 1):
+                    emit(frames[i])
+                i += 1
+                continue
+
+            if act == "cloud" and i in seg_map and i not in seg_failed:
+                a, b = seg_map[i]
+                got = _cloud_segment(frames, a, b, pair_frames,
+                                     os.path.join(workdir, f"seg_{a}"),
+                                     prompt, _cp, cancel_check)
+                if got:
+                    for pth in got:
+                        emit(pth)
+                    covered_until = b
+                    cloud_done += 1
+                    i = b + 1
+                    continue
+                for p_ in range(a, b + 1):
+                    actions[p_] = "rife"
+                seg_failed.add(i)
+                if cancel_check and cancel_check():
+                    return None, True
+
+            mids = _rife_between(frames[i], frames[i + 1],
+                                 pair_frames(i) - 1, workdir, str(i))
+            if mids is None:
+                for _ in range(pair_frames(i) - 1):
+                    emit(frames[i])
+            else:
+                rife_calls += len(mids)
+                for m in mids:
+                    emit(m)
+                for m in mids:
+                    try: os.remove(m)
+                    except OSError: pass
+            i += 1
+
+        # 6. POST: основной ESRGAN по всем финальным кадрам
+        if enhance and engines["esrgan"] and idx:
+            prog(88, f"POST: ESRGAN x{esrgan_scale} по {idx} кадрам...")
+            # ESRGAN ожидает имена realesrgan пишет те же имена файлов
+            src_for_esr = os.path.join(workdir, "for_esr")
+            os.makedirs(src_for_esr, exist_ok=True)
+            for f in _frame_paths(out_dir):
+                shutil.copy2(f, os.path.join(src_for_esr, os.path.basename(f)))
+            result, w = _esrgan_post(src_for_esr, workdir, esrgan_scale,
+                                     esrgan_model, detail_keep)
+            if w:
+                log("[!] " + w)
+            if result:
+                new_out = os.path.join(workdir, "post_out")
+                os.makedirs(new_out, exist_ok=True)
+                for i2, f in enumerate(result, 1):
+                    shutil.copy2(f, os.path.join(new_out, f"frame_{i2:04d}.png"))
+                out_dir = new_out
+                idx = len(result)
+        elif enhance and not engines["esrgan"]:
+            log("[!] ESRGAN не установлен — POST пропущен")
+
+        # 6.5 полишинг
+        if polish and idx:
+            prog(94, "Полишинг...")
+            pol = os.path.join(workdir, "pol")
+            os.makedirs(pol, exist_ok=True)
+            ff = find_ffmpeg()
+            r = subprocess.run(
+                [ff, "-hide_banner", "-y", "-loglevel", "error",
+                 "-framerate", f"{out_fps:.4f}",
+                 "-i", os.path.join(out_dir, "frame_%04d.png"),
+                 "-vf", "deband=1thr=0.015:2thr=0.025:3thr=0.025:4thr=0.025,"
+                        "unsharp=5:5:0.3:5:5:0.0",
+                 os.path.join(pol, "frame_%04d.png")],
+                capture_output=True, text=True, encoding="utf-8", errors="replace")
+            if r.returncode == 0 and len(os.listdir(pol)) >= idx * 0.9:
+                out_dir = pol
+
+        # 7. сборка
+        prog(96, "Сборка...")
+        assemble_frames(out_dir, output_path, fps=out_fps)
+
+        # 8. отчёт
+        dur_in = sum(pair_dt.values()) or (len(analysis) * (1.0 / max(src_fps, 1)))
+        dur_out = idx / out_fps
+        rep = [print_report(analysis), "",
+               f"Вход:  {len(raw)} кадров, ~{dur_in:.2f} с"
+               + (" (VFR)" if info.get("vfr") == "1" else f" @ {src_fps:.1f} fps"),
+               f"Выход: {idx} кадров @ {out_fps:.0f} fps, {dur_out:.2f} с "
+               f"(темп: {'сохранён' if abs(dur_out - dur_in) < 0.6 else 'сдвиг'})",
+               f"RIFE-кадров синтезировано: {rife_calls}",
+               f"Облачных сегментов: {cloud_done}",
+               f"Стадии: pre-денойз={'да' if pre_denoise else 'нет'} "
+               f"POST-ESRGAN={'да' if enhance and engines['esrgan'] else 'нет'} "
+               f"полинг={'да' if polish else 'нет'}"]
+        report_path = os.path.splitext(output_path)[0] + "_report.txt"
+        with open(report_path, "w", encoding="utf-8") as f:
+            f.write("\n".join(rep))
+        prog(100, "Готово")
+        return output_path, report_path
+
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)

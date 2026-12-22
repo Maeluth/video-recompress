@@ -1,0 +1,13 @@
+# Ядро работает только на stdlib + ffmpeg (всё остальное опционально)
+# --- обязательно для .exe ---
+pyinstaller
+tkinterdnd2        # drag-and-drop в GUI
+sv-ttk             # светлая/тёмная тема
+
+# --- рекомендуется (нейро-вкладка) ---
+# без numpy motion-анализ деградирует до квадрантной классификации (грубее)
+numpy
+
+# --- локальные AI-движки скачиваются приложением в ai_engines/ ---
+# Real-ESRGAN ncnn-vulkan (Vulkan: Intel/AMD/NVIDIA)
+# RIFE ncnn-vulkan (Vulkan)

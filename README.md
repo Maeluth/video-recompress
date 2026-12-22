@@ -2,12 +2,22 @@
 
 Video compression GUI tool with tkinter interface and ffmpeg backend. Supports batch processing, presets, and real-time preview.
 
-## Quick Start
+## Setup
 
-```bash
-pip install -r requirements.txt
-python recompress_app.py
-```
+1. Install FFmpeg:
+   - **Windows**: Download from https://ffmpeg.org/download.html and add to PATH
+   - **macOS**: `brew install ffmpeg`
+   - **Linux**: `sudo apt install ffmpeg`
+
+2. Install dependencies:
+   ```bash
+   pip install -r requirements.txt
+   ```
+
+3. Run:
+   ```bash
+   python recompress_app.py
+   ```
 
 ## Features
 
