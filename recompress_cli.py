@@ -210,6 +210,7 @@ def cmd_neural(args):
         detail_keep=args.keep,
         budget=args.budget,
         easing=not args.no_easing,
+        ease_span=args.ease_span,
         prompt=args.prompt,
         on_log=lambda m: None,
         progress_callback=prog2,
@@ -359,6 +360,8 @@ def main():
     nr.add_argument("--keep", type=int, default=40, help="% оригинала в blend (0-100)")
     nr.add_argument("--no-easing", action="store_true",
                     help="выключить «живое движение» (равномерные таймстепы)")
+    nr.add_argument("--ease-span", type=int, default=2,
+                    help="охват сплайна: 1 локальный, 2 средний, 3 глобальный")
     nr.add_argument("--prompt", default="", help="Промпт для облачных сегментов")
     nr.add_argument("-o", "--output")
 

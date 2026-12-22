@@ -196,16 +196,17 @@ def _cloud_segment(frames, seg_start, seg_end, pair_frames, out_dir, prompt,
 # «Живое движение»: arc-length ремэппинг таймстепов (сплайн скорости)
 # ---------------------------------------------------------------------------
 
-def _easing_map(analysis, pair_dt, pair_frames_fn):
+def _easing_map(analysis, pair_dt, pair_frames_fn, span=2):
     """
-    «Живое движение» через Catmull-Rom по позициям ключей.
+    «Живое движение» через Hermite-сплайн с настраиваемым охватом.
 
-    Позиция ключа k: P_k = cumsum(vx, vy) (средний вектор потока).
-    Catmull-Rom даёт C1-траекторию: на разворотах касательная ~0
-    (торможение->остановка->разгон), на пиках — лёгкий overshoot.
-    Фантому на времени tau ставится таймстеп f = проекция P(tau) на хорду
-    пары — то есть ГДЕ объект должен быть, а не «линейно между».
-    Результат: slow-in/slow-out сами, без каскадов и гостинга.
+    Позиции ключей: P = cumsum(vx, vy) (средние векторы потока).
+    Касательная ключа i: m_i = (P[i+span] - P[i-span]) / (2*span).
+    span=1 -> локальный ease (только соседние изломы),
+    span=2 -> средний, span=3 -> глобальный (видит весь замах руки).
+    Hermite по таким касательным = Catmull-Rom обобщённого окна;
+    на разворотах внутри охвата скорость сама проваливается к нулю.
+    Фантому на равномерной сетке -> t = проекция P(s) на хорду пары.
     """
     try:
         import numpy as np
@@ -214,6 +215,7 @@ def _easing_map(analysis, pair_dt, pair_frames_fn):
     n = len(analysis)
     if n < 5:
         return {}
+    span = max(1, min(4, int(span)))
 
     vx = np.array([float(r.get("vx", 0.0)) for r in analysis])
     vy = np.array([float(r.get("vy", 0.0)) for r in analysis])
@@ -226,11 +228,23 @@ def _easing_map(analysis, pair_dt, pair_frames_fn):
     if tk[-1] <= 0:
         return {}
 
-    def cr(p0, p1, p2, p3, s):
+    # касательные через охват span (в «индексном» времени ключей)
+    def tangents(P):
+        m = np.zeros_like(P)
+        for i in range(len(P)):
+            lo = max(i - span, 0)
+            hi = min(i + span, len(P) - 1)
+            denom = float(hi - lo) if hi > lo else 1.0
+            m[i] = (P[hi] - P[lo]) / denom
+        return m
+
+    Mx = tangents(Px)
+    My = tangents(Py)
+
+    def hermite(p0, m0, p1, m1, s):
         s2, s3 = s * s, s * s * s
-        return 0.5 * ((2 * p1) + (-p0 + p2) * s
-                      + (2 * p0 - 5 * p1 + 4 * p2 - p3) * s2
-                      + (-p0 + 3 * p1 - 3 * p2 + p3) * s3)
+        return ((2 * s3 - 3 * s2 + 1) * p0 + (s3 - 2 * s2 + s) * m0
+                + (-2 * s3 + 3 * s2) * p1 + (s3 - s2) * m1)
 
     out = {}
     for r in analysis:
@@ -238,21 +252,16 @@ def _easing_map(analysis, pair_dt, pair_frames_fn):
         cnt = pair_frames_fn(i) - 1
         if cnt <= 0 or i + 1 >= len(tk):
             continue
-        # соседние ключи (края дублируем)
-        i0, i1 = max(i - 1, 0), i
-        i2, i3 = min(i + 1, n), min(i + 2, n)
-        a, b = float(tk[i]), float(tk[i + 1])
         ax, ay = float(Px[i]), float(Py[i])
         dx, dy = float(Px[i + 1]) - ax, float(Py[i + 1]) - ay
         den = dx * dx + dy * dy
         if den < 1e-6:
             continue
-        # нормализованные касательные через dt (CR в «индексном» времени)
         ts = []
         for j in range(cnt):
             s = (j + 1) / (cnt + 1)
-            px = cr(Px[i0], Px[i1], Px[i2], Px[i3], s)
-            py = cr(Py[i0], Py[i1], Py[i2], Py[i3], s)
+            px = hermite(ax, float(Mx[i]), ax + dx, float(Mx[i + 1]), s)
+            py = hermite(ay, float(My[i]), ay + dy, float(My[i + 1]), s)
             f = ((px - ax) * dx + (py - ay) * dy) / den
             ts.append(min(0.96, max(0.04, float(f))))
         out[i] = ts
@@ -308,6 +317,7 @@ def neural_restore(input_path, output_path=None,
                    prompt="",
                    polish=True,
                    easing=True,               # «живое движение» (сплайн скорости)
+                   ease_span=2,               # охват сплайна в ключах (1..3)
                    on_log=None,
                    progress_callback=None,
                    cancel_check=None):
@@ -376,7 +386,7 @@ def neural_restore(input_path, output_path=None,
         ease_ts = {}
         if easing and out_fps > src_fps * 1.15:
             try:
-                ease_ts = _easing_map(analysis, pair_dt, pair_frames)
+                ease_ts = _easing_map(analysis, pair_dt, pair_frames, span=ease_span)
                 if ease_ts:
                     log(f"Живое движение: таймстепы по сплайну скорости ({len(ease_ts)} пар)")
             except Exception as e:
