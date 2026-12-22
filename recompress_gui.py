@@ -2552,6 +2552,9 @@ if {esc}ERRORLEVEL{esc}{esc} NEQ 0 (
         self.nr_enhance = tk.BooleanVar(value=True)
         ttk.Checkbutton(f2, text="Покадровое улучшение (Real-ESRGAN)", variable=self.nr_enhance)\
             .pack(side="left")
+        self.nr_ease = tk.BooleanVar(value=True)
+        ttk.Checkbutton(f2, text="Живое движение (сплайн скорости)", variable=self.nr_ease)\
+            .pack(side="left", padx=(14, 0))
         ttk.Label(f2, text=" x").pack(side="left", padx=(8, 0))
         self.nr_escale = tk.StringVar(value="2")
         ttk.Combobox(f2, textvariable=self.nr_escale, values=["2", "4"],
@@ -2752,6 +2755,7 @@ if {esc}ERRORLEVEL{esc}{esc} NEQ 0 (
                     detail_keep=self.nr_keep.get(),
                     budget=self.nr_budget.get(),
                     max_cloud_segments=6,
+                    easing=self.nr_ease.get(),
                     prompt=self.nr_prompt.get().strip(),
                     on_log=self._nr_log_line,
                     progress_callback=self._progress,
