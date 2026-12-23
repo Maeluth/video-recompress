@@ -43,7 +43,7 @@ from videotools.upscale import upscale
 from videotools import neural, ai_tools, cloud_flf2v
 from videotools.motion import analyze_video, print_report
 
-WINDOW_TITLE = "Video Toolkit |\\T/| TieflingMori"
+WINDOW_TITLE = "Video Toolkit |\\T/| Maeluth"
 WINDOW_SIZE = "780x700"
 
 
@@ -170,7 +170,7 @@ class App:
             f"Video Toolkit\n\n"
             f"Качественная обработка видео без потери качества.\n"
             f"{format_size(0)}Сжатие, фильтры, аудио, стабилизация и многое другое.\n\n"
-            f"Автор: TieflingMori |\\T/|\n\n"
+            f"Автор: Maeluth |\\T/|\n\n"
             f"Версия: {CURRENT_VERSION}{update_info}\n\n"
             f"Собрано на Python + ffmpeg + sv_ttk",
         )
@@ -2483,7 +2483,7 @@ chcp 65001 >nul
 echo ====================================
 echo  Сжатие видео — пресет: {preset}
 echo  Экспортировано из Video Toolkit
-echo  Автор: TieflingMori |\\T/|
+echo  Автор: Maeluth |\\T/|
 echo ====================================
 echo.
 

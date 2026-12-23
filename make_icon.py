@@ -4,7 +4,7 @@ from PIL import Image, ImageDraw, ImageFont
 import os
 
 def generate_icon(path):
-    """Создаёт иконку .ico с логотипом TieflingMori."""
+    """Создаёт иконку .ico с логотипом Maeluth."""
     sizes = [256, 128, 64, 48, 32, 16]
     images = []
 
