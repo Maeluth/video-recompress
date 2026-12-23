@@ -214,6 +214,7 @@ def cmd_neural(args):
         ease_strength=args.ease_strength,
         hold_compact=not args.no_hold_compact,
         hold_min=args.hold_min,
+        line_clean=not args.no_line_clean,
         prompt=args.prompt,
         on_log=lambda m: None,
         progress_callback=prog2,
@@ -371,6 +372,8 @@ def main():
                     help="не сжимать мёртвые паузы источника (по умолчанию сжимаются)")
     nr.add_argument("--hold-min", type=int, default=3,
                     help="до скольки кадров укорачивать паузу (1=макс. щедрость к движению)")
+    nr.add_argument("--no-line-clean", action="store_true",
+                    help="выключить чистку линий (edge-aware, без роста пикселей)")
     nr.add_argument("--prompt", default="", help="Промпт для облачных сегментов")
     nr.add_argument("-o", "--output")
 

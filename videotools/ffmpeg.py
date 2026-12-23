@@ -44,11 +44,19 @@ def _find_exe(name):
 
 
 def find_ffmpeg():
-    return _find_exe("ffmpeg.exe")
+    for n in ("ffmpeg.exe", "ffmpeg"):
+        p = _find_exe(n)
+        if p:
+            return p
+    return None
 
 
 def find_ffprobe():
-    return _find_exe("ffprobe.exe")
+    for n in ("ffprobe.exe", "ffprobe"):
+        p = _find_exe(n)
+        if p:
+            return p
+    return None
 
 
 def detect_gpu_encoder():

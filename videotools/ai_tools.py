@@ -43,9 +43,11 @@ def base_dir():
 
 def esrgan_exe():
     d = os.path.join(base_dir(), ESRGAN_DIR)
+    want = ("realesrgan-ncnn-vulkan.exe", "realesrgan-ncnn-vulkan")
     for root, _dirs, files in os.walk(d):
-        if "realesrgan-ncnn-vulkan.exe" in files:
-            return os.path.join(root, "realesrgan-ncnn-vulkan.exe")
+        for w in want:
+            if w in files:
+                return os.path.join(root, w)
     return None
 
 
@@ -67,9 +69,11 @@ def esrgan_available_models():
 
 def rife_exe():
     d = os.path.join(base_dir(), RIFE_DIR)
+    want = ("rife-ncnn-vulkan.exe", "rife-ncnn-vulkan")
     for root, _dirs, files in os.walk(d):
-        if "rife-ncnn-vulkan.exe" in files:
-            return os.path.join(root, "rife-ncnn-vulkan.exe")
+        for w in want:
+            if w in files:
+                return os.path.join(root, w)
     return None
 
 
