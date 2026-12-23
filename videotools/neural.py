@@ -69,6 +69,18 @@ def _frame_paths(d):
 # PRE: лёгкий временной денойз (для чистого входа RIFE)
 # ---------------------------------------------------------------------------
 
+def _polish_vf(esrgan_done, line_clean):
+    """Цепь финальной обработки. Без ESRGAN включается режим «чистки линий»:
+    bilateral (шум заливок при целых контурах) -> deband -> cas (резкость без
+    гало) -> микро-унsharp. Разрешение НЕ меняется — качество не пикселями."""
+    if (not esrgan_done) and line_clean:
+        return ("bilateral=sigmaS=4:sigmaR=0.15,"
+                "deband=1thr=0.012:2thr=0.02:3thr=0.02:4thr=0.02,"
+                "cas=0.6,unsharp=5:5:0.2:5:5:0.0")
+    return ("deband=1thr=0.015:2thr=0.025:3thr=0.025:4thr=0.025,"
+            "unsharp=5:5:0.3:5:5:0.0")
+
+
 def _light_temporal(frames_dir, workdir):
     """atadenoise + deband без изменения размера. Шум гиф-палитры -> фон
     стабилен для оптического потока."""
@@ -402,6 +414,8 @@ def neural_restore(input_path, output_path=None,
                    ease_strength=0.75,        # доля сплайна (0=линейно, 1=макс)
                    hold_compact=True,         # сжатие мёртвых пауз источника
                    hold_min=3,                # до скольки кадров укорачивать холд
+                   line_clean=True,           # чистка линий без роста пикселей
+                                              # (активна, когда ESRGAN не работал)
                    on_log=None,
                    progress_callback=None,
                    cancel_check=None):
@@ -597,6 +611,7 @@ def neural_restore(input_path, output_path=None,
             i += 1
 
         # 6. POST: основной ESRGAN по всем финальным кадрам
+        esrgan_done = False
         if enhance and engines["esrgan"] and idx:
             prog(88, f"POST: ESRGAN x{esrgan_scale} по {idx} кадрам...")
             # ESRGAN ожидает имена realesrgan пишет те же имена файлов
@@ -615,12 +630,15 @@ def neural_restore(input_path, output_path=None,
                     shutil.copy2(f, os.path.join(new_out, f"frame_{i2:04d}.png"))
                 out_dir = new_out
                 idx = len(result)
+                esrgan_done = True
         elif enhance and not engines["esrgan"]:
             log("[!] ESRGAN не установлен — POST пропущен")
 
-        # 6.5 полишинг
+        # 6.5 полишинг / чистка линий: без ESRGAN включаем edge-aware режим
+        # (bilateral гладит флэт и бережёт линии, cas резает без гало) —
+        # качество без роста пикселей
         if polish and idx:
-            prog(94, "Полишинг...")
+            prog(94, "Чистка линий..." if (line_clean and not esrgan_done) else "Полишинг...")
             pol = os.path.join(workdir, "pol")
             os.makedirs(pol, exist_ok=True)
             ff = find_ffmpeg()
@@ -628,8 +646,7 @@ def neural_restore(input_path, output_path=None,
                 [ff, "-hide_banner", "-y", "-loglevel", "error",
                  "-framerate", f"{out_fps:.4f}",
                  "-i", os.path.join(out_dir, "frame_%04d.png"),
-                 "-vf", "deband=1thr=0.015:2thr=0.025:3thr=0.025:4thr=0.025,"
-                        "unsharp=5:5:0.3:5:5:0.0",
+                 "-vf", _polish_vf(esrgan_done, line_clean),
                  os.path.join(pol, "frame_%04d.png")],
                 capture_output=True, text=True, encoding="utf-8", errors="replace")
             if r.returncode == 0 and len(os.listdir(pol)) >= idx * 0.9:
@@ -651,7 +668,8 @@ def neural_restore(input_path, output_path=None,
                f"Облачных сегментов: {cloud_done}",
                f"Стадии: pre-денойз={'да' if pre_denoise else 'нет'} "
                f"POST-ESRGAN={'да' if enhance and engines['esrgan'] else 'нет'} "
-               f"полинг={'да' if polish else 'нет'}"]
+               f"полинг={'да' if polish else 'нет'}"
+               + (f" чистка_линий={'да' if (line_clean and not esrgan_done) else 'нет'}")]
         report_path = os.path.splitext(output_path)[0] + "_report.txt"
         with open(report_path, "w", encoding="utf-8") as f:
             f.write("\n".join(rep))

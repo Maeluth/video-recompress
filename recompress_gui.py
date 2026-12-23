@@ -2572,6 +2572,9 @@ if {esc}ERRORLEVEL{esc}{esc} NEQ 0 (
         ttk.Label(f2, text="холд ≥").pack(side="left", padx=(4, 2))
         self.nr_holdmin = tk.IntVar(value=3)
         tk.Spinbox(f2, from_=1, to=8, textvariable=self.nr_holdmin, width=3).pack(side="left")
+        self.nr_lclean = tk.BooleanVar(value=True)
+        ttk.Checkbutton(f2, text="Чистка линий без роста (если нет ESRGAN)",
+                        variable=self.nr_lclean).pack(side="left", padx=(10, 0))
         ttk.Label(f2, text=" x").pack(side="left", padx=(8, 0))
         self.nr_escale = tk.StringVar(value="2")
         ttk.Combobox(f2, textvariable=self.nr_escale, values=["2", "4"],
@@ -2777,6 +2780,7 @@ if {esc}ERRORLEVEL{esc}{esc} NEQ 0 (
                     ease_strength=self.nr_estrength.get() / 100.0,
                     hold_compact=self.nr_hold.get(),
                     hold_min=int(self.nr_holdmin.get() or 3),
+                    line_clean=self.nr_lclean.get(),
                     prompt=self.nr_prompt.get().strip(),
                     on_log=self._nr_log_line,
                     progress_callback=self._progress,
