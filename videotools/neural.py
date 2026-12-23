@@ -196,17 +196,17 @@ def _cloud_segment(frames, seg_start, seg_end, pair_frames, out_dir, prompt,
 # «Живое движение»: arc-length ремэппинг таймстепов (сплайн скорости)
 # ---------------------------------------------------------------------------
 
-def _easing_map(analysis, pair_dt, pair_frames_fn, span=2):
+def _easing_map(analysis, pair_dt, pair_frames_fn, span=3, strength=0.75):
     """
     «Живое движение» через Hermite-сплайн с настраиваемым охватом.
 
     Позиции ключей: P = cumsum(vx, vy) (средние векторы потока).
     Касательная ключа i: m_i = (P[i+span] - P[i-span]) / (2*span).
-    span=1 -> локальный ease (только соседние изломы),
-    span=2 -> средний, span=3 -> глобальный (видит весь замах руки).
-    Hermite по таким касательным = Catmull-Rom обобщённого окна;
-    на разворотах внутри охвата скорость сама проваливается к нулю.
-    Фантому на равномерной сетке -> t = проекция P(s) на хорду пары.
+    span — глобальность охвата; strength (0..1) — доля сплайна
+    (0 = линейно, 1 = полный ease). После смеси применяется ПОЛ ШАГА:
+    соседние f не могут сблизиться ближе, чем half-uniform — это
+    убивает «плоскогорья» (залипшие дубли) на концах сегментов,
+    сохраняя холмы скорости.
     """
     try:
         import numpy as np
@@ -252,18 +252,40 @@ def _easing_map(analysis, pair_dt, pair_frames_fn, span=2):
         cnt = pair_frames_fn(i) - 1
         if cnt <= 0 or i + 1 >= len(tk):
             continue
+        # касательные через охват span (в «индексном» времени ключей)
         ax, ay = float(Px[i]), float(Py[i])
         dx, dy = float(Px[i + 1]) - ax, float(Py[i + 1]) - ay
         den = dx * dx + dy * dy
         if den < 1e-6:
             continue
-        ts = []
+        # сырые f -> монотонизация -> смесь с равномерными (strength)
+        # -> forward/backward проходы с полом шага (анти-плато)
+        raw = []
         for j in range(cnt):
             s = (j + 1) / (cnt + 1)
             px = hermite(ax, float(Mx[i]), ax + dx, float(Mx[i + 1]), s)
             py = hermite(ay, float(My[i]), ay + dy, float(My[i + 1]), s)
             f = ((px - ax) * dx + (py - ay) * dy) / den
-            ts.append(min(0.96, max(0.04, float(f))))
+            raw.append(min(1.0, max(0.0, float(f))))
+        # cummax (проекция хорды обязана идти вперёд)
+        for j in range(1, cnt):
+            raw[j] = max(raw[j], raw[j - 1])
+        lam = max(0.0, min(1.0, float(strength)))
+        ts = []
+        for j in range(cnt):
+            u = (j + 1) / (cnt + 1)
+            ts.append(lam * raw[j] + (1 - lam) * u)
+        min_step = 0.5 / (cnt + 1)
+        # forward-пол от левой границы (ключ A!) — не только между фантомами,
+        # но и от реальных кадров: фантом у самого ключа = видимое плато
+        prev = min_step
+        for j in range(cnt):
+            ts[j] = max(ts[j], prev)
+            prev = ts[j] + min_step
+        if ts[-1] > 1.0 - min_step:            # не влезло — пропорц. сжатие
+            k = (1.0 - min_step) / ts[-1]
+            ts = [t * k for t in ts]
+        ts = [min(0.96, max(0.04, t)) for t in ts]
         out[i] = ts
     return out
 
@@ -317,7 +339,8 @@ def neural_restore(input_path, output_path=None,
                    prompt="",
                    polish=True,
                    easing=True,               # «живое движение» (сплайн скорости)
-                   ease_span=2,               # охват сплайна в ключах (1..3)
+                   ease_span=3,               # охват сплайна в ключах (1..4)
+                   ease_strength=0.75,        # доля сплайна (0=линейно, 1=макс)
                    on_log=None,
                    progress_callback=None,
                    cancel_check=None):
@@ -386,9 +409,11 @@ def neural_restore(input_path, output_path=None,
         ease_ts = {}
         if easing and out_fps > src_fps * 1.15:
             try:
-                ease_ts = _easing_map(analysis, pair_dt, pair_frames, span=ease_span)
+                ease_ts = _easing_map(analysis, pair_dt, pair_frames,
+                                      span=ease_span, strength=ease_strength)
                 if ease_ts:
-                    log(f"Живое движение: таймстепы по сплайну скорости ({len(ease_ts)} пар)")
+                    log(f"Живое движение: сплайн span={ease_span} "
+                        f"strength={ease_strength*100:.0f}% ({len(ease_ts)} пар)")
             except Exception as e:
                 log(f"[!] easing выключен: {e}")
 
