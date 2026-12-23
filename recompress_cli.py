@@ -212,6 +212,7 @@ def cmd_neural(args):
         easing=not args.no_easing,
         ease_span=args.ease_span,
         ease_strength=args.ease_strength,
+        hold_compact=not args.no_hold_compact,
         prompt=args.prompt,
         on_log=lambda m: None,
         progress_callback=prog2,
@@ -365,6 +366,8 @@ def main():
                     help="охват сплайна: 1 локальный, 2 средний, 3 глобальный, 4 очень")
     nr.add_argument("--ease-strength", type=float, default=0.75,
                     help="сила easing 0..1 (0=линейно, 1=максимум, без плато)")
+    nr.add_argument("--no-hold-compact", action="store_true",
+                    help="не сжимать мёртвые паузы источника (по умолчанию сжимаются)")
     nr.add_argument("--prompt", default="", help="Промпт для облачных сегментов")
     nr.add_argument("-o", "--output")
 
