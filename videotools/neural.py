@@ -395,6 +395,221 @@ def _rife_between(frame_a, frame_b, n_mids, workdir, tag, ts=None):
 
 
 # ---------------------------------------------------------------------------
+# Переиспользуемые стадии. Порядок: build_plan -> execute_interpolation ->
+# apply_upscale -> apply_polish. neural_restore() ниже — лишь вызов этих
+# стадий подряд; любую стадию можно вызвать отдельно (DESIGN.md, закон 1).
+# ---------------------------------------------------------------------------
+
+def build_plan(info, analysis, target_fps, factor, src_fps, *,
+               easing=True, ease_span=3, ease_strength=0.75,
+               hold_compact=True, hold_min=3,
+               budget="balanced", cloud_ready=False,
+               max_cloud_segments=6, cloud_segment_pairs=4,
+               log=lambda m: None):
+    """Анализ -> план исполнения (маршрутизация, dt-планы, холды, easing).
+    Чистая функция чисел: кадры не трогает."""
+    has_dt = bool(analysis) and float(analysis[0].get("dt") or 0) > 0
+    out_fps = float(target_fps or (25 if has_dt else src_fps * factor))
+    pair_dt = {r["pair"]: r.get("dt", 0.0) for r in analysis}
+
+    # базовый план кадров: НАКОПИТЕЛЬНОЕ округление вместо round() на пару.
+    # round(dt*fps) систематически плывёт дробным темпом: 30->48fps даёт
+    # round(1.6)=2 на каждой паре = +25% длительности. Кумулятивный floor
+    # сохраняет общую длительность с точностью до одного кадра.
+    n_pairs = max(len(analysis), (max(pair_dt) + 1) if pair_dt else 0)
+    dt_default = 0.0
+    if pair_dt:
+        pos = [v for v in pair_dt.values() if v > 0]
+        dt_default = sorted(pos)[len(pos) // 2] if pos else (1.0 / max(src_fps, 1))
+    base = {}
+    acc_prev = 0.0
+    acc = 0.0
+    for i in range(n_pairs):
+        acc += max(float(pair_dt.get(i, dt_default)), 0.0) * out_fps
+        base[i] = max(1, min(int(acc) - int(acc_prev), 16))
+        acc_prev = acc
+
+    frame_plan = {}   # поверх base кладёт сжатие паузов (_compact_holds)
+
+    def pair_frames(i):
+        if i in frame_plan:
+            return frame_plan[i]
+        return base.get(i, max(1, min(int(round(
+            (dt_default or 1.0 / max(src_fps, 1)) * out_fps)), 16)))
+
+    actions, segments, ncloud = plan_routing(
+        analysis, budget=budget, cloud_ready=cloud_ready,
+        max_segments=max_cloud_segments,
+        cloud_segment_pairs=cloud_segment_pairs, factor=factor)
+
+    if hold_compact and analysis:
+        def _base(i):
+            return base.get(i, 1)
+        try:
+            frame_plan.update(_compact_holds(analysis, actions, _base,
+                                             max_hold=max(1, int(hold_min))))
+            touched = sum(1 for r in analysis
+                          if frame_plan.get(r["pair"], 99) < _base(r["pair"]))
+            if touched:
+                log(f"Сжатие пауз: укорочено холдов — {touched} "
+                    f"(кадры отданы соседнему движению)")
+        except Exception as e:
+            log(f"[!] hold-compact выключен: {e}")
+
+    ease_ts = {}
+    if easing and out_fps > src_fps * 1.15:
+        try:
+            ease_ts = _easing_map(analysis, pair_dt, pair_frames,
+                                  span=ease_span, strength=ease_strength)
+            if ease_ts:
+                log(f"Живое движение: сплайн span={ease_span} "
+                    f"strength={ease_strength*100:.0f}% ({len(ease_ts)} пар)")
+        except Exception as e:
+            log(f"[!] easing выключен: {e}")
+
+    seg_map = {}
+    for (a, b) in segments:
+        for p in range(a, b + 1):
+            seg_map[p] = (a, b)
+    if budget != "eco":
+        log(f"Облако: {ncloud} сегмент(ов)"
+            if cloud_ready else "Облако: не настроен (ключ) -> всё локально")
+
+    return {
+        "out_fps": out_fps, "pair_dt": pair_dt, "frame_plan": frame_plan,
+        "pair_frames": pair_frames, "actions": actions, "segments": segments,
+        "seg_map": seg_map, "ease_ts": ease_ts,
+        "need_interp": out_fps > src_fps * 1.15,
+    }
+
+
+def execute_interpolation(frames, plan, workdir, engines, *, prompt="",
+                          log=lambda m: None, prog=None, cancel_check=None):
+    """Заполняет промежутки по плану. -> (out_dir, n, stats) | None (отмена)."""
+    prog = prog or (lambda p, m="": None)
+    out_dir = os.path.join(workdir, "out")
+    os.makedirs(out_dir, exist_ok=True)
+    idx = [0]
+
+    def emit(src):
+        idx[0] += 1
+        shutil.copy2(src, os.path.join(out_dir, f"frame_{idx[0]:04d}.png"))
+
+    pair_frames = plan["pair_frames"]
+    actions = plan["actions"]
+    ease_ts = plan["ease_ts"]
+    seg_map = plan["seg_map"]
+    n = len(frames)
+    if plan["need_interp"] and not engines["rife"]:
+        log("[!] RIFE не установлен — вставки будут дубликатами")
+
+    i = 0
+    covered_until = -1
+    seg_failed = set()
+    cloud_done = 0
+    rife_calls = 0
+
+    while i < n:
+        if cancel_check and cancel_check():
+            return None
+        if i > covered_until:
+            emit(frames[i])
+        if i == n - 1 or not plan["need_interp"] or i <= covered_until:
+            i += 1
+            continue
+
+        act = actions.get(i, "rife")
+        base_pct = 28 + (i / n) * 55
+
+        def _cp(p, m=""):
+            prog(min(base_pct + p * 0.25, 90), m)
+
+        if act == "dup":
+            for _ in range(pair_frames(i) - 1):
+                emit(frames[i])
+            i += 1
+            continue
+
+        if act == "cloud" and i in seg_map and i not in seg_failed:
+            a, b = seg_map[i]
+            got = _cloud_segment(frames, a, b, pair_frames,
+                                 os.path.join(workdir, f"seg_{a}"),
+                                 prompt, _cp, cancel_check)
+            if got:
+                for pth in got:
+                    emit(pth)
+                covered_until = b
+                cloud_done += 1
+                i = b + 1
+                continue
+            for p_ in range(a, b + 1):
+                actions[p_] = "rife"
+            seg_failed.add(i)
+            if cancel_check and cancel_check():
+                return None
+
+        mids = _rife_between(frames[i], frames[i + 1],
+                             pair_frames(i) - 1, workdir, str(i),
+                             ts=ease_ts.get(i))
+        if mids is None:
+            for _ in range(pair_frames(i) - 1):
+                emit(frames[i])
+        else:
+            rife_calls += len(mids)
+            for m in mids:
+                emit(m)
+            for m in mids:
+                try: os.remove(m)
+                except OSError: pass
+        i += 1
+
+    return out_dir, idx[0], {"rife_calls": rife_calls, "cloud_done": cloud_done}
+
+
+def apply_upscale(out_dir, workdir, *, scale=2, model="realesrgan-x4plus",
+                  detail_keep=40, log=lambda m: None, prog=None):
+    """POST-апскейл ВСЕХ финальных кадров + blend оригинала.
+    -> (out_dir, n, done). Движок обязан быть (проверка на вызывающем)."""
+    prog = prog or (lambda p, m="": None)
+    paths = _frame_paths(out_dir)
+    if not paths:
+        return out_dir, 0, False
+    prog(88, f"POST: ESRGAN x{scale} по {len(paths)} кадрам...")
+    src_for_esr = os.path.join(workdir, "for_esr")
+    os.makedirs(src_for_esr, exist_ok=True)
+    for f in paths:
+        shutil.copy2(f, os.path.join(src_for_esr, os.path.basename(f)))
+    result, w = _esrgan_post(src_for_esr, workdir, scale, model, detail_keep)
+    if w:
+        log("[!] " + w)
+    if not result:
+        return out_dir, len(paths), False
+    new_out = os.path.join(workdir, "post_out")
+    os.makedirs(new_out, exist_ok=True)
+    for i2, f in enumerate(result, 1):
+        shutil.copy2(f, os.path.join(new_out, f"frame_{i2:04d}.png"))
+    return new_out, len(result), True
+
+
+def apply_polish(out_dir, workdir, out_fps, *, esrgan_done=False,
+                 line_clean=True, n_frames=0):
+    """Полишинг/чистка линий (edge-aware, когда ESRGAN не работал). -> out_dir."""
+    pol = os.path.join(workdir, "pol")
+    os.makedirs(pol, exist_ok=True)
+    ff = find_ffmpeg()
+    r = subprocess.run(
+        [ff, "-hide_banner", "-y", "-loglevel", "error",
+         "-framerate", f"{out_fps:.4f}",
+         "-i", os.path.join(out_dir, "frame_%04d.png"),
+         "-vf", _polish_vf(esrgan_done, line_clean),
+         os.path.join(pol, "frame_%04d.png")],
+        capture_output=True, text=True, encoding="utf-8", errors="replace")
+    if r.returncode == 0 and len(os.listdir(pol)) >= max(1, n_frames) * 0.9:
+        return pol
+    return out_dir
+
+
+# ---------------------------------------------------------------------------
 # Главный вход
 # ---------------------------------------------------------------------------
 
@@ -469,21 +684,6 @@ def neural_restore(input_path, output_path=None,
             return None, True
         log(print_report(analysis))
 
-        # dt-планирование (VFR-честное)
-        has_dt = bool(analysis) and float(analysis[0].get("dt") or 0) > 0
-        out_fps = float(target_fps or (25 if has_dt else src_fps * factor))
-        pair_dt = {r["pair"]: r.get("dt", 0.0) for r in analysis}
-
-        frame_plan = {}   # заполняется _compact_holds (сжатие пауз)
-
-        def pair_frames(i):
-            if i in frame_plan:
-                return frame_plan[i]
-            dt = pair_dt.get(i, 0.0)
-            if dt > 0:
-                return max(1, min(int(round(dt * out_fps)), 16))
-            return int(round(out_fps / src_fps)) if src_fps else factor
-
         # 3. PRE: лёгкий временной денойз (помогает потоку RIFE)
         frames = raw
         if pre_denoise:
@@ -492,165 +692,43 @@ def neural_restore(input_path, output_path=None,
             if w:
                 log("[!] " + w)
 
-        # 4. маршрутизация
-        actions, segments, ncloud = plan_routing(
-            analysis, budget=budget, cloud_ready=cloud_ready,
-            max_segments=max_cloud_segments,
-            cloud_segment_pairs=cloud_segment_pairs, factor=factor)
+        # 4. план исполнения (маршрутизация, сжатие пауз, easing) — стадия
+        plan = build_plan(info, analysis, target_fps, factor, src_fps,
+                          easing=easing, ease_span=ease_span,
+                          ease_strength=ease_strength,
+                          hold_compact=hold_compact, hold_min=hold_min,
+                          budget=budget, cloud_ready=cloud_ready,
+                          max_cloud_segments=max_cloud_segments,
+                          cloud_segment_pairs=cloud_segment_pairs, log=log)
+        out_fps = plan["out_fps"]
+        pair_dt = plan["pair_dt"]
 
-        # 4b. сжатие мёртвых пауз источника (tempo-safe редистрибуция кадров)
-        if hold_compact and analysis:
-            def _base(i):
-                dt = pair_dt.get(i, 0.0)
-                return (max(1, min(int(round(dt * out_fps)), 16)) if dt > 0
-                        else int(round(out_fps / src_fps)) if src_fps else factor)
-            try:
-                frame_plan.update(_compact_holds(analysis, actions, _base,
-                                                 max_hold=max(1, int(hold_min))))
-                touched = sum(1 for r in analysis
-                              if frame_plan.get(r["pair"], 99) < _base(r["pair"]))
-                if touched:
-                    log(f"Сжатие пауз: укорочено холдов — {touched} "
-                        f"(кадры отданы соседнему движению)")
-            except Exception as e:
-                log(f"[!] hold-compact выключен: {e}")
+        # 5. интерполяция — стадия
+        res = execute_interpolation(frames, plan, workdir, engines,
+                                    prompt=prompt, log=log, prog=prog,
+                                    cancel_check=cancel_check)
+        if res is None:
+            return None, True
+        out_dir, idx, stats = res
+        rife_calls = stats["rife_calls"]
+        cloud_done = stats["cloud_done"]
 
-        # 4c. карта «живого движения» (после плана кадров — числа должны совпадать)
-        ease_ts = {}
-        if easing and out_fps > src_fps * 1.15:
-            try:
-                ease_ts = _easing_map(analysis, pair_dt, pair_frames,
-                                      span=ease_span, strength=ease_strength)
-                if ease_ts:
-                    log(f"Живое движение: сплайн span={ease_span} "
-                        f"strength={ease_strength*100:.0f}% ({len(ease_ts)} пар)")
-            except Exception as e:
-                log(f"[!] easing выключен: {e}")
-
-        seg_map = {}
-        for (a, b) in segments:
-            for p in range(a, b + 1):
-                seg_map[p] = (a, b)
-        if budget != "eco":
-            log(f"Облако: {ncloud} сегмент(ов)"
-                if cloud_ready else "Облако: не настроен (ключ) -> всё локально")
-
-        # 5. интерполяция
-        out_dir = os.path.join(workdir, "out")
-        os.makedirs(out_dir, exist_ok=True)
-
-        def emit(src):
-            nonlocal idx
-            shutil.copy2(src, os.path.join(out_dir, f"frame_{idx:04d}.png"))
-            idx += 1
-
-        n = len(frames)
-        need_interp = out_fps > src_fps * 1.15
-        if need_interp and not engines["rife"]:
-            log("[!] RIFE не установлен — вставки будут дубликатами")
-
-        i = 0
-        idx = 1  # ffmpeg image2 по умолчанию читает с 1 — нумеруем так же
-        covered_until = -1
-        seg_failed = set()
-        cloud_done = 0
-        rife_calls = 0
-
-        while i < n:
-            if cancel_check and cancel_check():
-                return None, True
-            if i > covered_until:
-                emit(frames[i])
-            if i == n - 1 or not need_interp or i <= covered_until:
-                i += 1
-                continue
-
-            act = actions.get(i, "rife")
-            base_pct = 28 + (i / n) * 55
-
-            def _cp(p, m=""):
-                prog(min(base_pct + p * 0.25, 90), m)
-
-            if act == "dup":
-                for _ in range(pair_frames(i) - 1):
-                    emit(frames[i])
-                i += 1
-                continue
-
-            if act == "cloud" and i in seg_map and i not in seg_failed:
-                a, b = seg_map[i]
-                got = _cloud_segment(frames, a, b, pair_frames,
-                                     os.path.join(workdir, f"seg_{a}"),
-                                     prompt, _cp, cancel_check)
-                if got:
-                    for pth in got:
-                        emit(pth)
-                    covered_until = b
-                    cloud_done += 1
-                    i = b + 1
-                    continue
-                for p_ in range(a, b + 1):
-                    actions[p_] = "rife"
-                seg_failed.add(i)
-                if cancel_check and cancel_check():
-                    return None, True
-
-            mids = _rife_between(frames[i], frames[i + 1],
-                                 pair_frames(i) - 1, workdir, str(i),
-                                 ts=ease_ts.get(i))
-            if mids is None:
-                for _ in range(pair_frames(i) - 1):
-                    emit(frames[i])
-            else:
-                rife_calls += len(mids)
-                for m in mids:
-                    emit(m)
-                for m in mids:
-                    try: os.remove(m)
-                    except OSError: pass
-            i += 1
-
-        # 6. POST: основной ESRGAN по всем финальным кадрам
+        # 6. POST: апскейл — отдельная операция (опциональна)
         esrgan_done = False
         if enhance and engines["esrgan"] and idx:
-            prog(88, f"POST: ESRGAN x{esrgan_scale} по {idx} кадрам...")
-            # ESRGAN ожидает имена realesrgan пишет те же имена файлов
-            src_for_esr = os.path.join(workdir, "for_esr")
-            os.makedirs(src_for_esr, exist_ok=True)
-            for f in _frame_paths(out_dir):
-                shutil.copy2(f, os.path.join(src_for_esr, os.path.basename(f)))
-            result, w = _esrgan_post(src_for_esr, workdir, esrgan_scale,
-                                     esrgan_model, detail_keep)
-            if w:
-                log("[!] " + w)
-            if result:
-                new_out = os.path.join(workdir, "post_out")
-                os.makedirs(new_out, exist_ok=True)
-                for i2, f in enumerate(result, 1):
-                    shutil.copy2(f, os.path.join(new_out, f"frame_{i2:04d}.png"))
-                out_dir = new_out
-                idx = len(result)
-                esrgan_done = True
+            out_dir, idx, esrgan_done = apply_upscale(
+                out_dir, workdir, scale=esrgan_scale, model=esrgan_model,
+                detail_keep=detail_keep, log=log, prog=prog)
         elif enhance and not engines["esrgan"]:
             log("[!] ESRGAN не установлен — POST пропущен")
 
-        # 6.5 полишинг / чистка линий: без ESRGAN включаем edge-aware режим
-        # (bilateral гладит флэт и бережёт линии, cas резает без гало) —
-        # качество без роста пикселей
+        # 6.5 полишинг / чистка линий — отдельная операция
+        # (без ESRGAN включает edge-aware режим: качество без роста пикселей)
         if polish and idx:
             prog(94, "Чистка линий..." if (line_clean and not esrgan_done) else "Полишинг...")
-            pol = os.path.join(workdir, "pol")
-            os.makedirs(pol, exist_ok=True)
-            ff = find_ffmpeg()
-            r = subprocess.run(
-                [ff, "-hide_banner", "-y", "-loglevel", "error",
-                 "-framerate", f"{out_fps:.4f}",
-                 "-i", os.path.join(out_dir, "frame_%04d.png"),
-                 "-vf", _polish_vf(esrgan_done, line_clean),
-                 os.path.join(pol, "frame_%04d.png")],
-                capture_output=True, text=True, encoding="utf-8", errors="replace")
-            if r.returncode == 0 and len(os.listdir(pol)) >= idx * 0.9:
-                out_dir = pol
+            out_dir = apply_polish(out_dir, workdir, out_fps,
+                                   esrgan_done=esrgan_done,
+                                   line_clean=line_clean, n_frames=idx)
 
         # 7. сборка
         prog(96, "Сборка...")

@@ -228,6 +228,39 @@ def cmd_neural(args):
         print(f"Отчёт: {report}")
 
 
+def cmd_ops(args):
+    """Отдельные нейро-операции из реестра (DESIGN.md: функции по одной)."""
+    from videotools import ops as ops_mod
+    if args.op == "list":
+        for k, v in ops_mod.OPS.items():
+            print(f"{k:12s} [{v['needs']:6s}] {v['title']} — {v['desc']}")
+        print("порядок-подсказка:", " -> ".join(ops_mod.ORDER))
+        return
+    if not args.input:
+        print("нужен входной файл (или op list)"); return
+    name = "line_clean" if args.op == "lineclean" else args.op
+    entry = ops_mod.OPS.get(name)
+    if not entry:
+        print("нет такой операции:", args.op); return
+    if not os.path.isfile(args.input):
+        print("нет файла:", args.input); return
+    dst = args.output or (os.path.splitext(args.input)[0] + f"_{name}.mp4")
+    kw = {}
+    if name == "interpolate":
+        kw = dict(target_fps=args.fps or 48,
+                  easing=not args.no_easing, ease_span=args.ease_span,
+                  ease_strength=args.ease_strength,
+                  hold_compact=not args.no_hold, hold_min=args.hold_min,
+                  pre_denoise=not args.no_pre, budget=args.budget,
+                  prompt=args.prompt or "")
+    elif name == "upscale":
+        kw = dict(scale=args.scale, model=args.model, detail_keep=args.keep)
+    out, rep = entry["fn"](args.input, dst, on_log=lambda m: print("  " + m), **kw)
+    if out:
+        print("->", out)
+        print(rep)
+
+
 def cmd_diagnose(args):
     print(diagnose(args.input))
 
@@ -377,6 +410,26 @@ def main():
     nr.add_argument("--prompt", default="", help="Промпт для облачных сегментов")
     nr.add_argument("-o", "--output")
 
+    # op — отдельные нейро-операции (denoise|interpolate|upscale|lineclean|list)
+    op = sub.add_parser("op",
+                        help="Отдельная нейро-операция из реестра ops.OPS")
+    op.add_argument("op", choices=["denoise", "interpolate", "upscale",
+                                   "lineclean", "list"])
+    op.add_argument("input", nargs="?")
+    op.add_argument("-o", "--output")
+    op.add_argument("--fps", type=int, default=None, help="цель для interpolate")
+    op.add_argument("--no-easing", action="store_true")
+    op.add_argument("--ease-span", type=int, default=3)
+    op.add_argument("--ease-strength", type=float, default=0.75)
+    op.add_argument("--no-hold", action="store_true", help="не сжимать паузы")
+    op.add_argument("--hold-min", type=int, default=3)
+    op.add_argument("--no-pre", action="store_true", help="без PRE-денойза")
+    op.add_argument("--budget", choices=["eco", "balanced", "max"], default="eco")
+    op.add_argument("--prompt", default="")
+    op.add_argument("--scale", type=int, default=2, help="для upscale")
+    op.add_argument("--model", default="realesr-animevideov3", help="для upscale")
+    op.add_argument("--keep", type=int, default=45, help="% оригинала для upscale")
+
     args = parser.parse_args()
 
     if not args.command:
@@ -388,7 +441,7 @@ def main():
          "filters": cmd_filters, "convert": cmd_convert,
          "extract-audio": cmd_extract_audio, "watermark": cmd_watermark,
          "diagnose": cmd_diagnose, "audio": cmd_audio,
-         "enhance": cmd_enhance, "neural": cmd_neural,
+         "enhance": cmd_enhance, "neural": cmd_neural, "op": cmd_ops,
          "stabilize": cmd_stabilize,
          "reverse": cmd_reverse, "rotate": cmd_rotate,
          "flip": cmd_flip, "resize": cmd_resize,

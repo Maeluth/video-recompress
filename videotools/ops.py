@@ -1,0 +1,188 @@
+# -*- coding: utf-8 -*-
+"""
+ops.py — слой операций (DESIGN.md, закон 1): каждая операция самостоятельна,
+«файлы вошёл -> файл вышел», без каких-либо скрытых зависимостей от других
+операций.
+
+neural_restore (вкладка «Нейро») = готовый рецепт из этих стадий; но любую
+операцию можно вызвать одну — из CLI, очереди или будущего конструктора
+рецептов (этап B).
+"""
+import os
+import shutil
+import tempfile
+
+from .video import get_info
+from .motion import analyze_video
+from . import neural
+from . import ai_tools
+from .neural import (extract_frames, assemble_frames, _frame_paths,
+                     _light_temporal, build_plan, execute_interpolation,
+                     apply_upscale, apply_polish)
+
+# рекомендуемый порядок (физика, не догма — см. warn_order)
+ORDER = ["denoise", "interpolate", "upscale", "line_clean"]
+
+
+def warn_order(seq):
+    """Предупреждения о спорных порядках. Не запреты: комбинирование свободно."""
+    w = []
+    if "upscale" in seq and "interpolate" in seq:
+        if seq.index("upscale") < seq.index("interpolate"):
+            w.append("апскейл перед интерполяцией: обработка кадров, которые "
+                     "интерполятор часть создаст заново — дороже и может усилить "
+                     "артефакты вставки")
+    if "denoise" in seq and "interpolate" in seq:
+        if seq.index("denoise") > seq.index("interpolate"):
+            w.append("денойз после интерполяции: шум мешал угадывать движение "
+                     "на входе — инбеты могли унаследовать дрожь")
+    return w
+
+
+def _open_log(on_log):
+    return on_log if on_log else (lambda m: None)
+
+
+def _factor_for(target_fps, src_fps):
+    f = max(1, round((target_fps or src_fps * 2) / max(src_fps, 1e-6)))
+    return 1 if f <= 1 else (2 if f <= 2 else (4 if f <= 4 else 8))
+
+
+# ---------------------------------------------------------------------------
+# операции
+# ---------------------------------------------------------------------------
+
+def op_denoise(src, dst, strength=None, on_log=None, cancel_check=None):
+    """Лёгкий временной денойз alone (без интерполяции/апскейла)."""
+    log = _open_log(on_log)
+    info = get_info(src)
+    fps = float(info.get("fps") or 30) or 30
+    wd = tempfile.mkdtemp(prefix="op_denoise_")
+    try:
+        fdir = os.path.join(wd, "frames")
+        extract_frames(src, fdir)
+        paths, w = _light_temporal(fdir, wd)
+        if w:
+            log("[!] " + w)
+        if not paths:
+            raise RuntimeError("денойз не вернул кадров")
+        out_dir = os.path.join(wd, "renum")
+        os.makedirs(out_dir, exist_ok=True)
+        for i, p in enumerate(paths, 1):
+            shutil.copy2(p, os.path.join(out_dir, f"frame_{i:04d}.png"))
+        assemble_frames(out_dir, dst, fps)
+        return dst, f"denoise: {len(paths)} кадров @ {fps:.1f} fps"
+    finally:
+        shutil.rmtree(wd, ignore_errors=True)
+
+
+def op_interpolate(src, dst, target_fps=48, easing=True, ease_span=3,
+                   ease_strength=0.75, hold_compact=True, hold_min=3,
+                   pre_denoise=True, budget="eco", cloud_ready=None,
+                   prompt="", on_log=None, progress=None, cancel_check=None):
+    """Интерполяция движения: анализ -> план (холды/easing/маршруты) -> RIFE.
+    Отдельная операция: апскейл/полинг не трогает."""
+    log = _open_log(on_log)
+    if cloud_ready is None:
+        from . import cloud_flf2v
+        cloud_ready = cloud_flf2v.is_configured() and budget != "eco"
+    info = get_info(src)
+    src_fps = float(info.get("fps") or 30) or 30
+    engines = ai_tools.engines_status()
+    wd = tempfile.mkdtemp(prefix="op_interp_")
+    try:
+        fdir = os.path.join(wd, "frames")
+        extract_frames(src, fdir)
+        raw = _frame_paths(fdir)
+        if not raw:
+            raise RuntimeError("Нет кадров")
+        analysis = analyze_video(src, progress_callback=None,
+                                 cancel_check=cancel_check)
+        plan = build_plan(info, analysis, float(target_fps),
+                          _factor_for(target_fps, src_fps), src_fps,
+                          easing=easing, ease_span=ease_span,
+                          ease_strength=ease_strength,
+                          hold_compact=hold_compact, hold_min=hold_min,
+                          budget=budget, cloud_ready=cloud_ready,
+                          log=log)
+        frames = raw
+        if pre_denoise:
+            frames, w = _light_temporal(fdir, wd)
+            if w:
+                log("[!] " + w)
+        res = execute_interpolation(frames, plan, wd, engines, prompt=prompt,
+                                    log=log, prog=progress,
+                                    cancel_check=cancel_check)
+        if res is None:
+            return None, "отменено"
+        out_dir, n, stats = res
+        assemble_frames(out_dir, dst, plan["out_fps"])
+        return dst, (f"interpolate: {len(raw)} -> {n} кадров @ "
+                     f"{plan['out_fps']:.0f} fps, RIFE-мидов: {stats['rife_calls']}")
+    finally:
+        shutil.rmtree(wd, ignore_errors=True)
+
+
+def op_upscale(src, dst, scale=2, model="realesr-animevideov3",
+               detail_keep=45, on_log=None, progress=None, cancel_check=None):
+    """Нейро-апскейл всех кадров + blend оригинала. Частоту/темп не меняет."""
+    log = _open_log(on_log)
+    engines = ai_tools.engines_status()
+    if not engines.get("esrgan"):
+        raise RuntimeError("Real-ESRGAN не установлен (вкладка Нейро -> движки)")
+    info = get_info(src)
+    fps = float(info.get("fps") or 30) or 30
+    wd = tempfile.mkdtemp(prefix="op_upscale_")
+    try:
+        fdir = os.path.join(wd, "frames")
+        extract_frames(src, fdir)
+        out_dir, n, done = apply_upscale(
+            fdir, wd, scale=scale, model=model, detail_keep=detail_keep,
+            log=log, prog=progress)
+        if not done:
+            raise RuntimeError("апскейл не дал результата")
+        assemble_frames(out_dir, dst, fps)
+        return dst, f"upscale: {n} кадров x{scale} ({model}), keep {detail_keep}%"
+    finally:
+        shutil.rmtree(wd, ignore_errors=True)
+
+
+def op_line_clean(src, dst, on_log=None, cancel_check=None):
+    """Чистка линий без роста пикселей: bilateral+deband+cas. Флэт-арт друг."""
+    _open_log(on_log)
+    info = get_info(src)
+    fps = float(info.get("fps") or 30) or 30
+    wd = tempfile.mkdtemp(prefix="op_lclean_")
+    try:
+        fdir = os.path.join(wd, "frames")
+        extract_frames(src, fdir)
+        n = len(_frame_paths(fdir))
+        pol = apply_polish(fdir, wd, fps, esrgan_done=True, line_clean=True,
+                           n_frames=n)
+        assemble_frames(pol, dst, fps)
+        return dst, f"line_clean: {n} кадров (разрешение без изменений)"
+    finally:
+        shutil.rmtree(wd, ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------
+# реестр (для CLI/конструктора/советника — этап B)
+# ---------------------------------------------------------------------------
+
+OPS = {
+    "denoise": dict(title="Временной денойз", fn=op_denoise,
+                    needs="ffmpeg",
+                    desc="Убирает дрожь/шум между кадрами, темп не меняет"),
+    "interpolate": dict(title="Интерполяция движения", fn=op_interpolate,
+                        needs="rife",
+                        desc="RIFE + сплайн скорости + сжатие пауз: частота вверх, "
+                             "темп сохранён"),
+    "upscale": dict(title="Нейро-апскейл", fn=op_upscale,
+                    needs="esrgan",
+                    desc="Real-ESRGAN по всем кадрам + blend оригинала "
+                         "(осторожно с флэт-графикой!)"),
+    "line_clean": dict(title="Чистка линий", fn=op_line_clean,
+                       needs="ffmpeg",
+                       desc="bilateral+deband+cas: ровные линии без роста "
+                            "пикселей — выбор для флэт-арти"),
+}
