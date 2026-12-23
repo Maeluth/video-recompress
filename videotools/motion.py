@@ -342,15 +342,17 @@ def plan_routing(results, budget="balanced", cloud_ready=False,
         c = r["class"]
         if c == "cut":
             actions[r["pair"]] = "dup"
-        elif c == "static" and float(r.get("diff_avg", 0)) < T_DUP_EXACT:
-            # дубль-дубль: кадры пиксель-в-пиксель — интерполировать нечего
-            actions[r["pair"]] = "dup"
+        elif c == "static":
+            # дубль когда потока НЕТ (mag≈0) — RIFE тут выдумает мерцание.
+            # Через RIFE ведём только «медленное, но живое» (mag>0): пиксельный
+            # diff их недооценивает, а поток видит движение -> честный slow-out.
+            if float(r.get("mag", 0)) >= 0.3 and float(r.get("diff_avg", 0)) >= T_DUP_EXACT:
+                actions[r["pair"]] = "rife"
+            else:
+                actions[r["pair"]] = "dup"
         elif r["pair"] in cloud_set_pairs:
             actions[r["pair"]] = "cloud"
         else:
-            # «затишье» источника (торможение на развороте) тоже ведём через
-            # RIFE: в near-still парах есть живое движение, дубль убивает его
-            # мёртвой паузой («плато»), RIFE+easing даёт честный slow-out
             actions[r["pair"]] = "rife"
     return actions, chosen, len(chosen)
 

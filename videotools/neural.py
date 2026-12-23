@@ -291,8 +291,67 @@ def _easing_map(analysis, pair_dt, pair_frames_fn, span=3, strength=0.75):
 
 
 # ---------------------------------------------------------------------------
-# RIFE: нативные таймстепы (без каскада синтез->синтез)
+# Сжатие холдов: мёртвые паузы источника укорачиваем, кадры отдаём движению
 # ---------------------------------------------------------------------------
+
+def _compact_holds(analysis, actions, base_fn, max_hold=3, donor_cap=18):
+    """
+    mag~0 пары (источник реально стоит) съедают полный dt-слот -> «плато».
+    Урезаем такую пару до max_hold кадров, излишек отдаём ближайшей
+    ДВИЖУЩЕЙСЯ паре (справа или слева, не через cut). Сумма кадров и темп
+    сохраняются; глаз читает «короткий замер -> поехали» вместо плоскогорья.
+    Возвращает {pair: frames}.
+    """
+    plan = {r["pair"]: base_fn(r["pair"]) for r in analysis}
+    cls = {r["pair"]: r["class"] for r in analysis}
+    mg = {r["pair"]: float(r.get("mag", 0) or 0) for r in analysis}
+    pairs = sorted(plan)
+
+    def is_hold(i):
+        return (cls.get(i) != "cut" and mg.get(i, 9.0) < 0.4
+                and actions.get(i, "rife") == "dup" and plan[i] > max_hold)
+
+    def is_motion(i):
+        return (cls.get(i) in ("object", "global", "pan", "grid")
+                and mg.get(i, 0) >= 1.0 and actions.get(i, "rife") != "dup"
+                and plan[i] < donor_cap)
+
+    for i in pairs:
+        if not is_hold(i):
+            continue
+        steal = plan[i] - max_hold
+        donors = []
+        j = i + 1
+        while j <= pairs[-1]:
+            if cls.get(j) == "cut":
+                break
+            if is_motion(j):
+                donors.append(j)
+                break
+            j += 1
+        j = i - 1
+        while j >= pairs[0]:
+            if cls.get(j) == "cut":
+                break
+            if is_motion(j):
+                donors.append(j)
+                break
+            j -= 1
+        if not donors:
+            continue
+        half = (steal + len(donors) - 1) // len(donors)
+        for d in donors:
+            give = min(half, steal, donor_cap - plan[d])
+            if give > 0:
+                plan[d] += give
+                steal -= give
+            if steal <= 0:
+                break
+        # не пристроенный излишек остаётся в холде (корректность суммы)
+        plan[i] = max_hold + steal
+    return plan
+
+
 
 def _rife_between(frame_a, frame_b, n_mids, workdir, tag, ts=None):
     """
@@ -341,6 +400,7 @@ def neural_restore(input_path, output_path=None,
                    easing=True,               # «живое движение» (сплайн скорости)
                    ease_span=3,               # охват сплайна в ключах (1..4)
                    ease_strength=0.75,        # доля сплайна (0=линейно, 1=макс)
+                   hold_compact=True,         # сжатие мёртвых пауз источника
                    on_log=None,
                    progress_callback=None,
                    cancel_check=None):
@@ -399,23 +459,15 @@ def neural_restore(input_path, output_path=None,
         out_fps = float(target_fps or (25 if has_dt else src_fps * factor))
         pair_dt = {r["pair"]: r.get("dt", 0.0) for r in analysis}
 
+        frame_plan = {}   # заполняется _compact_holds (сжатие пауз)
+
         def pair_frames(i):
+            if i in frame_plan:
+                return frame_plan[i]
             dt = pair_dt.get(i, 0.0)
             if dt > 0:
                 return max(1, min(int(round(dt * out_fps)), 16))
             return int(round(out_fps / src_fps)) if src_fps else factor
-
-        # карта «живого движения» (если возможно)
-        ease_ts = {}
-        if easing and out_fps > src_fps * 1.15:
-            try:
-                ease_ts = _easing_map(analysis, pair_dt, pair_frames,
-                                      span=ease_span, strength=ease_strength)
-                if ease_ts:
-                    log(f"Живое движение: сплайн span={ease_span} "
-                        f"strength={ease_strength*100:.0f}% ({len(ease_ts)} пар)")
-            except Exception as e:
-                log(f"[!] easing выключен: {e}")
 
         # 3. PRE: лёгкий временной денойз (помогает потоку RIFE)
         frames = raw
@@ -430,6 +482,35 @@ def neural_restore(input_path, output_path=None,
             analysis, budget=budget, cloud_ready=cloud_ready,
             max_segments=max_cloud_segments,
             cloud_segment_pairs=cloud_segment_pairs, factor=factor)
+
+        # 4b. сжатие мёртвых пауз источника (tempo-safe редистрибуция кадров)
+        if hold_compact and analysis:
+            def _base(i):
+                dt = pair_dt.get(i, 0.0)
+                return (max(1, min(int(round(dt * out_fps)), 16)) if dt > 0
+                        else int(round(out_fps / src_fps)) if src_fps else factor)
+            try:
+                frame_plan.update(_compact_holds(analysis, actions, _base))
+                touched = sum(1 for r in analysis
+                              if frame_plan.get(r["pair"], 99) < _base(r["pair"]))
+                if touched:
+                    log(f"Сжатие пауз: укорочено холдов — {touched} "
+                        f"(кадры отданы соседнему движению)")
+            except Exception as e:
+                log(f"[!] hold-compact выключен: {e}")
+
+        # 4c. карта «живого движения» (после плана кадров — числа должны совпадать)
+        ease_ts = {}
+        if easing and out_fps > src_fps * 1.15:
+            try:
+                ease_ts = _easing_map(analysis, pair_dt, pair_frames,
+                                      span=ease_span, strength=ease_strength)
+                if ease_ts:
+                    log(f"Живое движение: сплайн span={ease_span} "
+                        f"strength={ease_strength*100:.0f}% ({len(ease_ts)} пар)")
+            except Exception as e:
+                log(f"[!] easing выключен: {e}")
+
         seg_map = {}
         for (a, b) in segments:
             for p in range(a, b + 1):
