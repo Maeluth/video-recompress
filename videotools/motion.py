@@ -35,6 +35,7 @@ AN_W = 128         # ширина анализа (скорость важнее 
 MAX_OFF = 5        # окно поиска смещения, px (на этой ширине)
 BLOCK = 12         # размер блока
 T_STATIC_DIFF = 1.5
+T_DUP_EXACT = 0.45     # ниже этого diff пара = реальный дубль (пиксель-в-пиксель)
 T_CUT_DIFF = 55.0
 T_MOVE = 0.6         # минимальный «настоящий» поток, px
 T_PAN_COH = 0.85
@@ -339,11 +340,17 @@ def plan_routing(results, budget="balanced", cloud_ready=False,
     actions = {}
     for r in results:
         c = r["class"]
-        if c in ("static", "cut"):
+        if c == "cut":
+            actions[r["pair"]] = "dup"
+        elif c == "static" and float(r.get("diff_avg", 0)) < T_DUP_EXACT:
+            # дубль-дубль: кадры пиксель-в-пиксель — интерполировать нечего
             actions[r["pair"]] = "dup"
         elif r["pair"] in cloud_set_pairs:
             actions[r["pair"]] = "cloud"
         else:
+            # «затишье» источника (торможение на развороте) тоже ведём через
+            # RIFE: в near-still парах есть живое движение, дубль убивает его
+            # мёртвой паузой («плато»), RIFE+easing даёт честный slow-out
             actions[r["pair"]] = "rife"
     return actions, chosen, len(chosen)
 
