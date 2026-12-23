@@ -2569,6 +2569,9 @@ if {esc}ERRORLEVEL{esc}{esc} NEQ 0 (
         self.nr_hold = tk.BooleanVar(value=True)
         ttk.Checkbutton(f2, text="Сжатие пауз источника",
                         variable=self.nr_hold).pack(side="left", padx=(10, 0))
+        ttk.Label(f2, text="холд ≥").pack(side="left", padx=(4, 2))
+        self.nr_holdmin = tk.IntVar(value=3)
+        tk.Spinbox(f2, from_=1, to=8, textvariable=self.nr_holdmin, width=3).pack(side="left")
         ttk.Label(f2, text=" x").pack(side="left", padx=(8, 0))
         self.nr_escale = tk.StringVar(value="2")
         ttk.Combobox(f2, textvariable=self.nr_escale, values=["2", "4"],
@@ -2773,6 +2776,7 @@ if {esc}ERRORLEVEL{esc}{esc} NEQ 0 (
                     ease_span=int(self.nr_espan.get()),
                     ease_strength=self.nr_estrength.get() / 100.0,
                     hold_compact=self.nr_hold.get(),
+                    hold_min=int(self.nr_holdmin.get() or 3),
                     prompt=self.nr_prompt.get().strip(),
                     on_log=self._nr_log_line,
                     progress_callback=self._progress,

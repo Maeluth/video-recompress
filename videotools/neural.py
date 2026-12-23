@@ -401,6 +401,7 @@ def neural_restore(input_path, output_path=None,
                    ease_span=3,               # охват сплайна в ключах (1..4)
                    ease_strength=0.75,        # доля сплайна (0=линейно, 1=макс)
                    hold_compact=True,         # сжатие мёртвых пауз источника
+                   hold_min=3,                # до скольки кадров укорачивать холд
                    on_log=None,
                    progress_callback=None,
                    cancel_check=None):
@@ -490,7 +491,8 @@ def neural_restore(input_path, output_path=None,
                 return (max(1, min(int(round(dt * out_fps)), 16)) if dt > 0
                         else int(round(out_fps / src_fps)) if src_fps else factor)
             try:
-                frame_plan.update(_compact_holds(analysis, actions, _base))
+                frame_plan.update(_compact_holds(analysis, actions, _base,
+                                                 max_hold=max(1, int(hold_min))))
                 touched = sum(1 for r in analysis
                               if frame_plan.get(r["pair"], 99) < _base(r["pair"]))
                 if touched:
