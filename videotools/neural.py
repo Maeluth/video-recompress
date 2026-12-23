@@ -256,7 +256,7 @@ def _easing_map(analysis, pair_dt, pair_frames_fn, span=3, strength=0.75):
         ax, ay = float(Px[i]), float(Py[i])
         dx, dy = float(Px[i + 1]) - ax, float(Py[i + 1]) - ay
         den = dx * dx + dy * dy
-        if den < 1e-6:
+        if den < 0.09:   # хорда < ~0.3px: проекция на шум — не easeм
             continue
         # сырые f -> монотонизация -> смесь с равномерными (strength)
         # -> forward/backward проходы с полом шага (анти-плато)
