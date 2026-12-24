@@ -45,6 +45,7 @@ def run_pipeline(input_path, output_path, steps, progress_callback=None, cancel_
             sid = step.get("id")
             p = step.get("params", {})
             ai = step.get("ai", False)
+            c = False  # ветки без ffmpeg-вызова (ops-нейро) не задают c
             is_last = (idx == len(enabled) - 1)
 
             # Прогресс этапа
@@ -105,14 +106,24 @@ def run_pipeline(input_path, output_path, steps, progress_callback=None, cancel_
 
             elif sid == "fps":
                 tfps = p.get("target_fps", 60)
-                if ai:
-                    # AI-режим: используем minterpolate уже встроенный в change_fps
-                    current_path, c = change_fps(
-                        current_path, target_fps=tfps,
-                        output_path=out_file,
-                        progress_callback=stage_prog,
-                        cancel_check=cancel_check,
-                    )
+                from . import ai_tools as _ai
+                if ai and _ai.engines_status().get("rife"):
+                    # нейро-режим: RIFE + easing/hold через реестр ops
+                    from . import ops as _ops
+                    got, rep = _ops.op_interpolate(
+                        current_path, out_file,
+                        target_fps=int(tfps),
+                        easing=p.get("easing", True),
+                        ease_span=p.get("ease_span", 3),
+                        ease_strength=p.get("ease_strength", 0.75),
+                        hold_compact=p.get("hold_compact", True),
+                        hold_min=p.get("hold_min", 3),
+                        pre_denoise=p.get("pre_denoise", False),
+                        budget="eco",
+                        progress=stage_prog, cancel_check=cancel_check)
+                    if got is None:
+                        return None, True
+                    current_path = out_file
                 else:
                     current_path, c = change_fps(
                         current_path, target_fps=tfps,
@@ -120,6 +131,8 @@ def run_pipeline(input_path, output_path, steps, progress_callback=None, cancel_
                         progress_callback=stage_prog,
                         cancel_check=cancel_check,
                     )
+                    if c:
+                        return None, True
 
             elif sid == "denoise":
                 level = p.get("level", "light")
@@ -143,13 +156,36 @@ def run_pipeline(input_path, output_path, steps, progress_callback=None, cancel_
 
             elif sid == "upscale":
                 scale_val = p.get("scale", 2.0)
-                mode = "enhanced" if ai else "fast"
-                current_path, c = upscale(
-                    current_path, scale=scale_val, mode=mode,
-                    output_path=out_file,
-                    progress_callback=stage_prog,
-                    cancel_check=cancel_check,
-                )
+                from . import ai_tools as _ai
+                if ai and _ai.engines_status().get("esrgan"):
+                    # нейро-апскейл Real-ESRGAN + blend (реестр ops)
+                    from . import ops as _ops
+                    got, rep = _ops.op_upscale(
+                        current_path, out_file,
+                        scale=int(scale_val) if float(scale_val) == int(scale_val) else 2,
+                        model=p.get("model", "realesr-animevideov3"),
+                        detail_keep=p.get("keep", 45),
+                        progress=stage_prog, cancel_check=cancel_check)
+                    if got is None:
+                        return None, True
+                    current_path = out_file
+                else:
+                    mode = "enhanced" if ai else "fast"
+                    current_path, c = upscale(
+                        current_path, scale=scale_val, mode=mode,
+                        output_path=out_file,
+                        progress_callback=stage_prog,
+                        cancel_check=cancel_check,
+                    )
+
+            elif sid == "line_clean":
+                from . import ops as _ops
+                got, rep = _ops.op_line_clean(
+                    current_path, out_file,
+                    progress=stage_prog, cancel_check=cancel_check)
+                if got is None:
+                    return None, True
+                current_path = out_file
 
             elif sid == "color":
                 current_path, c = apply_filters(

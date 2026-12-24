@@ -2148,6 +2148,11 @@ class App:
         self.en_up = tk.BooleanVar(value=False)
         self.en_up_val = tk.DoubleVar(value=2.0)
         self.en_up_gpu = tk.BooleanVar(value=True)  # GPU (scale_qsv) vs CPU (lanczos)
+        self.en_up_neural = tk.BooleanVar(value=False)  # Real-ESRGAN через ops
+        self.en_up_model = tk.StringVar(value="realesr-animevideov3")
+        self.en_up_keep = tk.IntVar(value=45)
+
+        self.en_lc = tk.BooleanVar(value=False)  # чистка линий (flat-арт, без роста)
 
         self.en_color = tk.BooleanVar(value=False)
         self.en_bright = tk.DoubleVar(value=0.0)
@@ -2163,8 +2168,9 @@ class App:
         self._en_build_step(0, "0. Артефакты", "Убрать дефекты сжатия (deblock)", self.en_artifacts, self._en_art_ui,
                             "Убирает «квадраты» из исходного видео ПЕРЕД обработкой.\n"
                             "deblock — быстрый H.264-деблокинг.")
-        self._en_build_step(1, "1. FPS", "Плавность (CPU)", self.en_fps, self._en_fps_ui,
-                            "30→60, 60→120. Только CPU — нет GPU-интерполяции.")
+        self._en_build_step(1, "1. FPS", "Плавность", self.en_fps, self._en_fps_ui,
+                            "Обычный режим — minterpolate (CPU). Нейро-режим — RIFE\n"
+                            "+ «живое движение» + сжатие пауз (нужен движок вкладки Нейро).")
         self._en_build_step(2, "2. Denoise", "Убрать шум (временной)", self.en_dn, self._en_dn_ui,
                             "Убирает зернистость, сохраняя детали. atadenoise — смотрит на\n"
                             "соседние кадры, отличает шум от текстуры. GPU — vpp_qsv (мгновенно).")
@@ -2172,11 +2178,14 @@ class App:
                             "GPU — vpp_qsv detail. CPU — unsharp.")
         self._en_build_step(4, "4. Апскейл", "Увеличить разрешение", self.en_up, self._en_up_ui,
                             "GPU — scale_qsv (мгновенно). CPU — lanczos+nlmeans.")
-        self._en_build_step(5, "5. Цвет", "Цветокоррекция", self.en_color, self._en_color_ui,
+        self._en_build_step(5, "5. Чистка линий", "Ровные линии без роста (флэт-арт)", self.en_lc, self._en_lc_ui,
+                            "bilateral+deband+cas: чистые заливки и плотный контур\n"
+                            "без изменения разрешения. Идеально для флэт-аниме.")
+        self._en_build_step(6, "6. Цвет", "Цветокоррекция", self.en_color, self._en_color_ui,
                             "Яркость, контраст, насыщенность. GPU — procamp, CPU — eq.")
-        self._en_build_step(6, "6. Сжатие", "Сжать видео (всегда GPU)", self.en_cmp, self._en_cmp_ui,
+        self._en_build_step(7, "7. Сжатие", "Сжать видео (всегда GPU)", self.en_cmp, self._en_cmp_ui,
                             "HEVC QSV или авто-определение GPU.")
-        self._en_build_step(7, "7. Проверка", "Авто-контроль качества (CPU)", self.en_check, self._en_check_ui,
+        self._en_build_step(8, "8. Проверка", "Авто-контроль качества (CPU)", self.en_check, self._en_check_ui,
                             "После сжатия: PSNR < порога → авто-sharpen.")
 
         bf = ttk.Frame(tab)
@@ -2184,6 +2193,13 @@ class App:
         ttk.Button(bf, text="Запустить конвейер", command=self._run_pipeline).pack(side="left")
         ttk.Button(bf, text="Отмена",
                    command=lambda: setattr(self, "cancel_flag", True)).pack(side="left", padx=8)
+
+    def _en_lc_ui(self, parent):
+        for w in parent.winfo_children(): w.destroy()
+        if self.en_lc.get():
+            ttk.Label(parent, text="цепочка: bilateral -> deband -> cas -> микро-унsharp "
+                                   "(разрешение не меняется)",
+                      font=("Segoe UI", 8), foreground="#888").pack(side="left")
 
     def _en_build_step(self, row, title, desc, var, ui_fn, hint):
         frame = ttk.LabelFrame(self.en_scroll, text=title, padding=6)
@@ -2240,7 +2256,8 @@ class App:
             ttk.Label(parent, text="Целевой FPS:").pack(side="left")
             ttk.Combobox(parent, textvariable=self.en_fps_val,
                          values=[24, 30, 60, 120], state="readonly", width=5).pack(side="left", padx=6)
-            ttk.Checkbutton(parent, text="Качественная (медленнее)", variable=self.en_fps_quality).pack(side="left", padx=12)
+            ttk.Checkbutton(parent, text="Нейро (RIFE + живое движение)",
+                            variable=self.en_fps_quality).pack(side="left", padx=12)
 
     def _en_dn_ui(self, parent):
         for w in parent.winfo_children(): w.destroy()
@@ -2269,6 +2286,19 @@ class App:
             lbl.pack(side="left")
             self.en_up_val.trace_add("write", lambda *a: lbl.configure(text=f"{self.en_up_val.get():.1f}x"))
             ttk.Checkbutton(parent, text="GPU (scale_qsv)", variable=self.en_up_gpu).pack(side="left", padx=12)
+            ttk.Checkbutton(parent, text="нейро ESRGAN", variable=self.en_up_neural,
+                            command=lambda: self._en_up_ui(
+                                self._en_inner_frames.get(4, parent))).pack(side="left", padx=4)
+            if self.en_up_neural.get():
+                try:
+                    models = ai_tools.esrgan_available_models() or \
+                        ["realesr-animevideov3", "realesrgan-x4plus"]
+                except Exception:
+                    models = ["realesr-animevideov3", "realesrgan-x4plus"]
+                ttk.Combobox(parent, textvariable=self.en_up_model,
+                             values=models, state="readonly", width=22).pack(side="left", padx=6)
+                ttk.Label(parent, text="оригинал %:").pack(side="left")
+                tk.Spinbox(parent, from_=0, to=90, textvariable=self.en_up_keep, width=3).pack(side="left", padx=2)
 
     def _en_color_ui(self, parent):
         for w in parent.winfo_children(): w.destroy()
@@ -2310,8 +2340,13 @@ class App:
              "params": {"level": self.en_dn_val.get()}},
             {"id": "sharpen", "enabled": self.en_sh.get() and not self.en_sh_gpu.get(),
              "params": {"level": self.en_sh_val.get()}},
-            {"id": "upscale", "enabled": self.en_up.get() and not self.en_up_gpu.get(),
-             "params": {"scale": self.en_up_val.get()}},
+            {"id": "upscale",
+             "enabled": self.en_up.get() and (self.en_up_neural.get() or not self.en_up_gpu.get()),
+             "params": {"scale": self.en_up_val.get(),
+                        "model": self.en_up_model.get(),
+                        "keep": self.en_up_keep.get()},
+             "ai": self.en_up_neural.get()},
+            {"id": "line_clean", "enabled": self.en_lc.get(), "params": {}},
             {"id": "color", "enabled": self.en_color.get(),
              "params": {"brightness": self.en_bright.get(), "contrast": self.en_contrast.get(),
                         "saturation": self.en_sat.get()}},
@@ -2328,7 +2363,7 @@ class App:
         use_gpu_vpp = (
             (self.en_dn.get() and self.en_dn_gpu.get()) or
             (self.en_sh.get() and self.en_sh_gpu.get()) or
-            (self.en_up.get() and self.en_up_gpu.get()) or
+            (self.en_up.get() and self.en_up_gpu.get() and not self.en_up_neural.get()) or
             self.en_color.get()
         ) and self.en_cmp.get() and detect_gpu_encoder() and "qsv" in detect_gpu_encoder()
 
@@ -2359,7 +2394,7 @@ class App:
                         kw["denoise"] = dn_map.get(self.en_dn_val.get(), 0)
                     if self.en_sh.get() and self.en_sh_gpu.get():
                         kw["sharpen"] = sh_map.get(self.en_sh_val.get(), 0)
-                    if self.en_up.get() and self.en_up_gpu.get():
+                    if self.en_up.get() and self.en_up_gpu.get() and not self.en_up_neural.get():
                         kw["upscale_scale"] = self.en_up_val.get()
                     if self.en_color.get():
                         kw["brightness"] = self.en_bright.get()

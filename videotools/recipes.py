@@ -96,6 +96,7 @@ def run_recipe(input_path, recipe_name, output_path=None,
 
             op = step.get("op")
             kw = {k: v for k, v in step.items() if k != "op"}
+            c = False  # ops-ветки сами управляют отменой
 
             stage_pct = int((i / total) * 100) if total > 0 else 0
 
@@ -137,6 +138,27 @@ def run_recipe(input_path, recipe_name, output_path=None,
             elif op == "speed":
                 current, c = speed_fn(current, output_path=out_path,
                                       progress_callback=_prog, cancel_check=cancel_check, **kw)
+            elif op == "neural":
+                # полный нейро-пресет (как вкладка «Нейро») одной операцией
+                from .neural import neural_restore
+                res = neural_restore(current, output_path=out_path, **kw)
+                if not res or not res[0]:
+                    return None, True
+                current = out_path
+            elif op in ("denoise", "interpolate", "upscale", "line_clean",
+                        "lineclean"):
+                # нейро-операции из реестра ops (этап B, DESIGN.md)
+                from . import ops as ops_mod
+                oid = "line_clean" if op == "lineclean" else op
+                entry = ops_mod.OPS.get(oid)
+                if not entry:
+                    raise ValueError(f"Неизвестная операция: {op}")
+                got, rep = entry["fn"](current, out_path, on_log=None,
+                                       progress=_prog,
+                                       cancel_check=cancel_check, **kw)
+                if got is None:
+                    return None, True
+                current = out_path
             else:
                 raise ValueError(f"Неизвестная операция: {op}")
 
