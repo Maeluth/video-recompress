@@ -34,7 +34,8 @@ except ImportError:
 AN_W = 128         # ширина анализа (скорость важнее точности для классификации)
 MAX_OFF = 5        # окно поиска смещения, px (на этой ширине)
 BLOCK = 12         # размер блока
-T_STATIC_DIFF = 1.5
+T_STATIC_DIFF = 1.5       # fallback; динамический порог считает _static_cut
+FLOW_MIN_DIFF = 0.12      # ниже — только шум сжатия, поток не считаем
 T_DUP_EXACT = 0.45     # ниже этого diff пара = реальный дубль (пиксель-в-пиксель)
 T_CUT_DIFF = 55.0
 T_MOVE = 0.6         # минимальный «настоящий» поток, px
@@ -201,6 +202,7 @@ def _analyze_flow(path, progress_callback, cancel_check, times=None):
         dts, dt_med = [], 0.0
 
     results = []
+    pending = []
     fs = w * h
     prev = None
     prev_per = 0.0
@@ -226,23 +228,13 @@ def _analyze_flow(path, progress_callback, cancel_check, times=None):
                 dt = dts[pair] if pair < len(dts) else 0.0
                 # масштаб времени: относительно медианного интервала
                 tsc = (dt_med / dt) if (dt_med and dt > 0) else 1.0
-                if diff < T_STATIC_DIFF:
+                if diff <= FLOW_MIN_DIFF or diff > T_CUT_DIFF:
                     mag, coh, fast, vx, vy = 0.0, 1.0, False, 0.0, 0.0
                 else:
                     mag, coh, fast, vx, vy = _flow_metrics(prev, fr)
-                results.append({
-                    "pair": pair,
-                    "diff_avg": round(diff, 2),
-                    "mag": round(mag, 2),
-                    "mag_s": round(mag / max(dt, 0.01), 1),   # px/с на 128-шкале
-                    "vx": round(vx, 2),
-                    "vy": round(vy, 2),
-                    "coherence": round(coh, 2),
-                    "periodic": round(per, 2),
-                    "fast": fast,
-                    "dt": round(dt, 3),
-                    "class": _classify(diff * tsc, mag * tsc, coh, per, fast),
-                })
+                pending.append((pair, diff, per, dt, tsc,
+                                mag, coh, fast, vx, vy))
+                _ = None
                 if progress_callback and total_dur > 0 and pair % 10 == 0:
                     sec = times[pair] if times and pair < len(times) else pair * (dt_med or 0.145)
                     progress_callback(min(int(sec / total_dur * 100), 99),
@@ -256,12 +248,57 @@ def _analyze_flow(path, progress_callback, cancel_check, times=None):
             proc.terminate()
         except Exception:
             pass
+    # второй проход: динамический порог статики по всему материалу
+    static_th = _static_cut([q[1] for q in pending], dt_med)
+    for (pair, diff, per, dt, tsc, mag, coh, fast, vx, vy) in pending:
+        cls = ("static" if (diff <= static_th and mag < T_MOVE)
+               else _classify(diff * tsc, mag * tsc, coh, per, fast))
+        results.append({
+            "pair": pair,
+            "diff_avg": round(diff, 2),
+            "mag": round(mag, 2),
+            "mag_s": round(mag / max(dt, 0.01), 1),   # px/с на 128-шкале
+            "vx": round(vx, 2),
+            "vy": round(vy, 2),
+            "coherence": round(coh, 2),
+            "periodic": round(per, 2),
+            "fast": fast,
+            "dt": round(dt, 3),
+            "class": cls,
+            "static_th": round(static_th, 2),
+        })
     return results
 
 
+def _static_cut(diffs, dt_med=0.033):
+    """Динамический порог статики: БИМОДАЛЬНЫЙ разрыв в распределении diff.
+    60fps-кино даёт малый diff на каждом шаге при непрерывном движении —
+    абсолютный порог его в статике не ловит. Пороги здесь — в единицах
+    'в секунду' (через dt_med), а не 'на кадр'."""
+    dt_med = dt_med if dt_med and dt_med > 0 else 0.033
+    s = sorted(d for d in diffs if d < T_CUT_DIFF)
+    if len(s) < 6:
+        return FLOW_MIN_DIFF
+    med = s[len(s) // 2]
+    if med / dt_med < 12:
+        # материал тихий целиком (слайды/экранка): статика почти всё
+        return max(FLOW_MIN_DIFF, min(0.8, s[int(len(s) * 0.94)]))
+    best, cut = 1.8, None
+    lo = max(1, int(len(s) * 0.06))          # под разрывом должен быть кластер
+    hi = int(len(s) * 0.94)                  # но не «вся картина статична»
+    jump_abs = max(0.4, 6.0 * dt_med)        # разрыв значим и в секундных
+    for i in range(lo, hi):
+        if s[i + 1] - s[i] < jump_abs:
+            continue
+        r = s[i + 1] / max(s[i], 1e-6)
+        if r > best:
+            best, cut = r, s[i]
+    return cut if cut is not None else max(FLOW_MIN_DIFF, 0.9 * s[0])
+
+
 def _classify(diff, mag, coh, per, fast):
-    if diff < T_STATIC_DIFF and mag < T_MOVE:
-        return "static"
+    # NOTE: static решается ДО вызова — динамическим _static_cut по материалу.
+    # Абсолютный порог здесь глушил 60fps-контент (малый diff на кадр — норма).
     if diff > T_CUT_DIFF:
         return "cut"
     if per > T_PERIODIC and (mag > T_MOVE or fast):

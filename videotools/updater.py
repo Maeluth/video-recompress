@@ -4,7 +4,7 @@ import urllib.request
 import json
 import threading
 
-CURRENT_VERSION = "2.2"
+CURRENT_VERSION = "2.7"
 UPDATE_URL = "https://api.github.com/repos/Maeluth/video-recompress/releases/latest"
 
 
