@@ -2544,7 +2544,7 @@ if {esc}ERRORLEVEL{esc}{esc} NEQ 0 (
         ttk.Label(f1, text="Интерполяция:").pack(side="left")
         self.nr_factor = tk.StringVar(value="auto")
         ttk.Combobox(f1, textvariable=self.nr_factor,
-                     values=["auto", "25", "48", "x2", "x4"], state="readonly", width=6).pack(side="left", padx=6)
+                     values=["auto", "25", "48", "60", "x2", "x4"], state="readonly", width=6).pack(side="left", padx=6)
         ttk.Label(f1, text="(auto ~24fps; 25/48 = целевой fps; x2/x4 = множитель)").pack(side="left")
 
         f2 = ttk.Frame(tab)
@@ -2636,7 +2636,9 @@ if {esc}ERRORLEVEL{esc}{esc} NEQ 0 (
         # Кнопки
         bf = ttk.Frame(tab)
         bf.grid(row=7, column=0, columnspan=3, pady=6, padx=12, sticky="w")
-        ttk.Button(bf, text="Только анализ движения", command=self._nr_analyze).pack(side="left")
+        ttk.Button(bf, text="Автопилот (советник)", command=self._nr_autopilot)\
+            .pack(side="left")
+        ttk.Button(bf, text="Только анализ движения", command=self._nr_analyze).pack(side="left", padx=8)
         ttk.Button(bf, text="Восстановить", command=self._nr_run).pack(side="left", padx=8)
         ttk.Button(bf, text="Отмена",
                    command=lambda: setattr(self, "cancel_flag", True)).pack(side="left", padx=8)
@@ -2739,6 +2741,83 @@ if {esc}ERRORLEVEL{esc}{esc} NEQ 0 (
                                       f"(модель {mid})")
                 self.root.after(0, lambda: self.progress.configure(value=100))
                 self.root.after(0, lambda: self.status_var.set("Анализ готов"))
+            except Exception as ex:
+                self._error(str(ex))
+        self._run_in_thread(target)
+
+    def _nr_autopilot(self):
+        path = self.nr_file.get().strip()
+        if not os.path.isfile(path):
+            messagebox.showwarning("Файл", "Выберите видео/GIF"); return
+
+        def target():
+            try:
+                from videotools import advisor
+                self._nr_log_line("=== Советник: анализ источника... ===")
+                r = advisor.prescribe(path)
+                st = r["settings"]
+
+                def apply():
+                    # применяем рекомендации к полям вкладки
+                    try:
+                        self.nr_factor.set(str(int(st["target_fps"])))
+                    except Exception:
+                        self.nr_factor.set("48")
+                    self.nr_enhance.set(bool(st["enhance"]))
+                    self.nr_ease.set(bool(st["easing"]))
+                    self.nr_espan.set(str(st["ease_span"]))
+                    self.nr_estrength.set(int(st["ease_strength"] * 100))
+                    try:
+                        self.nr_str_lbl.configure(
+                            text=f"{int(st['ease_strength']*100)}%")
+                    except Exception:
+                        pass
+                    self.nr_hold.set(bool(st["hold_compact"]))
+                    self.nr_holdmin.set(int(st["hold_min"]))
+                    self.nr_lclean.set(bool(st["line_clean"]))
+                    self.nr_escale.set(str(st["esrgan_scale"]))
+                    self.nr_keep.set(int(st["detail_keep"]))
+                    mdl = st.get("esrgan_model")
+                    if mdl:
+                        try:
+                            self.nr_emodel.set(mdl)
+                        except Exception:
+                            pass
+                    self.nr_budget.set(st.get("budget", "balanced"))
+                    # объяснения
+                    self._nr_log_line("=== Что увидел советник ===")
+                    for reason in r["reasons"]:
+                        self._nr_log_line("  • " + reason)
+                    sig = r["signals"]
+                    self._nr_log_line(
+                        f"  [плоскостность={sig.get('flat')} "
+                        f"резкость={sig.get('sharp')} "
+                        f"паддинг={'да' if sig.get('padded') else 'нет'} "
+                        f"VFR={'да' if sig.get('vfr') else 'нет'}]")
+                    rec = r.get("recipe") or {}
+                    steps = rec.get("steps", [])
+                    self._nr_log_line("=== Рецепт (можно править вручную) ===")
+                    if not steps:
+                        self._nr_log_line("  пуст — источник качественный, "
+                                          "вмешательство не нужно")
+                    for i, s in enumerate(steps, 1):
+                        w = s.get("why", "")
+                        self._nr_log_line(f"  {i}. {s['op']}"
+                                          + (f" — {w}" if w else "")
+                                          + (f"  {s.get('params')}"
+                                             if s.get("params") else ""))
+                    est = rec.get("est")
+                    if est:
+                        self._nr_log_line(
+                            f"  смета: ~{est.get('frames')} кадров, "
+                            f"GPU ~{est.get('gpu_min')} мин, "
+                            f"ноутбук ~{est.get('laptop_min')} мин")
+                    self._nr_log_line("Настройки применены к полям — жми "
+                                      "«Восстановить» или правь вручную.")
+                    self.progress.configure(value=100)
+                    self.status_var.set("Советник применил рекомендации")
+
+                self.root.after(0, apply)
             except Exception as ex:
                 self._error(str(ex))
         self._run_in_thread(target)

@@ -23,6 +23,26 @@ from .neural import (extract_frames, assemble_frames, _frame_paths,
 # рекомендуемый порядок (физика, не догма — см. warn_order)
 ORDER = ["denoise", "interpolate", "upscale", "line_clean"]
 
+# Паспорт цены, мс/кадр: (GPU 4090, ноутбучный iGPU/CPU). Замеры сессии
+# 2026-12: RIFE 800px GPU ~0.05c, iGPU ~1.2c; ESRGAN anime-x4 GPU ~2.3c,
+# iGPU(ncnn) ~43c; ffmpeg-цепочки на iGPU масштабируются с пикселями.
+COST = {
+    "denoise":     (20,   150),
+    "interpolate": (50,  1200),
+    "upscale":     (2300, 43000),
+    "line_clean":  (40,   350),
+}
+
+
+def recipe_cost(steps, n_frames):
+    """-> (секунды на GPU, секунд на ноутбуке) для рецепта."""
+    g = l = 0.0
+    for st in steps:
+        c = COST.get(st.get("op"), (0, 0))
+        g += c[0] * n_frames / 1000.0
+        l += c[1] * n_frames / 1000.0
+    return g, l
+
 
 def warn_order(seq):
     """Предупреждения о спорных порядках. Не запреты: комбинирование свободно."""
@@ -52,15 +72,19 @@ def _factor_for(target_fps, src_fps):
 # операции
 # ---------------------------------------------------------------------------
 
-def op_denoise(src, dst, strength=None, on_log=None, cancel_check=None):
+def op_denoise(src, dst, strength=None, on_log=None, progress=None,
+               cancel_check=None):
     """Лёгкий временной денойз alone (без интерполяции/апскейла)."""
     log = _open_log(on_log)
+    prog = progress or (lambda p, m="": None)
     info = get_info(src)
     fps = float(info.get("fps") or 30) or 30
     wd = tempfile.mkdtemp(prefix="op_denoise_")
     try:
+        prog(5, "извлечение кадров")
         fdir = os.path.join(wd, "frames")
         extract_frames(src, fdir)
+        prog(25, "денойз")
         paths, w = _light_temporal(fdir, wd)
         if w:
             log("[!] " + w)
@@ -70,7 +94,9 @@ def op_denoise(src, dst, strength=None, on_log=None, cancel_check=None):
         os.makedirs(out_dir, exist_ok=True)
         for i, p in enumerate(paths, 1):
             shutil.copy2(p, os.path.join(out_dir, f"frame_{i:04d}.png"))
+        prog(80, "сборка")
         assemble_frames(out_dir, dst, fps)
+        prog(100, "готово")
         return dst, f"denoise: {len(paths)} кадров @ {fps:.1f} fps"
     finally:
         shutil.rmtree(wd, ignore_errors=True)
@@ -147,19 +173,24 @@ def op_upscale(src, dst, scale=2, model="realesr-animevideov3",
         shutil.rmtree(wd, ignore_errors=True)
 
 
-def op_line_clean(src, dst, on_log=None, cancel_check=None):
+def op_line_clean(src, dst, on_log=None, progress=None, cancel_check=None):
     """Чистка линий без роста пикселей: bilateral+deband+cas. Флэт-арт друг."""
     _open_log(on_log)
+    prog = progress or (lambda p, m="": None)
     info = get_info(src)
     fps = float(info.get("fps") or 30) or 30
     wd = tempfile.mkdtemp(prefix="op_lclean_")
     try:
+        prog(5, "извлечение кадров")
         fdir = os.path.join(wd, "frames")
         extract_frames(src, fdir)
         n = len(_frame_paths(fdir))
+        prog(30, "фильтр-цепочка")
         pol = apply_polish(fdir, wd, fps, esrgan_done=True, line_clean=True,
                            n_frames=n)
+        prog(80, "сборка")
         assemble_frames(pol, dst, fps)
+        prog(100, "готово")
         return dst, f"line_clean: {n} кадров (разрешение без изменений)"
     finally:
         shutil.rmtree(wd, ignore_errors=True)
@@ -186,3 +217,62 @@ OPS = {
                        desc="bilateral+deband+cas: ровные линии без роста "
                             "пикселей — выбор для флэт-арти"),
 }
+
+
+# ---------------------------------------------------------------------------
+# исполнитель рецептов (этап B): рецепт = список шагов, исполняется подряд,
+# прогресс делится между шагами, отмена проверяется между шагами.
+# ---------------------------------------------------------------------------
+
+def run_recipe(src, dst, steps, on_log=None, progress=None, cancel_check=None):
+    """steps: [{"op": id, "params": {...}, "why": "..."}] или {"steps":[...]}"""
+    if isinstance(steps, dict):
+        steps = steps.get("steps", [])
+    log = _open_log(on_log)
+    prog = progress or (lambda p, m="": None)
+    if not steps:
+        shutil.copy2(src, dst)
+        log("рецепт пуст — файл скопирован без изменений")
+        return dst, "пустой рецепт (копия)"
+    warns = warn_order([s.get("op") for s in steps])
+    for w in warns:
+        log("[!] порядок: " + w)
+    wd = tempfile.mkdtemp(prefix="vt_recipe_")
+    reports = []
+    try:
+        cur = src
+        last = len(steps) - 1
+        for si, st in enumerate(steps):
+            if cancel_check and cancel_check():
+                return None, "отменено"
+            oid = st.get("op")
+            entry = OPS.get(oid)
+            if not entry:
+                raise ValueError("неизвестная операция в рецепте: %r" % oid)
+            log(f"[{si+1}/{len(steps)}] {entry['title']}"
+                + (f" — {st['why']}" if st.get("why") else ""))
+            p0 = 96.0 * si / len(steps)
+            p1 = 96.0 * (si + 1) / len(steps)
+
+            def _sub(p, m="", _a=p0, _b=p1, _t=entry["title"]):
+                prog(_a + max(0.0, min(100.0, p)) / 100.0 * (_b - _a),
+                     f"{_t}: {m}")
+
+            kw = dict(st.get("params") or {})
+            if si == last:
+                same = os.path.abspath(dst) == os.path.abspath(src)
+                out = os.path.join(wd, "final.mp4") if same else dst
+            else:
+                out = os.path.join(wd, f"step{si}.mp4")
+            got, rep = entry["fn"](cur, out, on_log=log, progress=_sub,
+                                   cancel_check=cancel_check, **kw)
+            if got is None:
+                return None, rep or "отменено"
+            reports.append(rep)
+            cur = got
+        if os.path.abspath(cur) != os.path.abspath(dst):
+            shutil.copy2(cur, dst)
+            cur = dst
+        return cur, "\n".join(reports)
+    finally:
+        shutil.rmtree(wd, ignore_errors=True)

@@ -226,9 +226,41 @@ def prescribe(path, analysis=None, screen_fps=60):
     out_frames = int(round(s["dur"] * st["target_fps"]))
     est_gpu = out_frames * (0.6 if st["enhance"] else 0.05)
     est_lap = out_frames * (43.0 if st["enhance"] else 1.5)
-    reasons.append(f"Смета: ~{out_frames} кадров; GPU-сервер ≈ {est_gpu/60:.1f} мин, "
-                   f"iGPU ноутбука ≈ {est_lap/60:.0f} мин"
+    reasons.append(f"Смета: ~{out_frames} кадров; GPU-сервер ~ {est_gpu/60:.1f} мин, "
+                   f"iGPU ноутбука ~ {est_lap/60:.0f} мин"
                    + (". Для этого пресета рекомендован сервер" if est_lap > 1200 else "."))
 
-    return {"settings": st, "reasons": reasons,
+    # --- рецепт: советник говорит СПИСКОМ ОПЕРАЦИЙ (DESIGN.md, закон 4) ----------
+    steps = []
+    if not good and st["target_fps"] > s["src_fps"] * 1.05:
+        why = ("заполнить дискретность движения" if s["src_fps"] < 15
+               else "сгладить частоту")
+        if s["padded"]:
+            why = "превратить телепорты поз в махи (холды ужать, кадры — снапам)"
+        steps.append({"op": "interpolate", "why": why, "params": {
+            "target_fps": st["target_fps"], "easing": st["easing"],
+            "ease_span": st["ease_span"], "ease_strength": st["ease_strength"],
+            "hold_compact": st["hold_compact"], "hold_min": st["hold_min"],
+            "pre_denoise": st["pre_denoise"], "budget": st["budget"],
+        }})
+    if st["enhance"]:
+        steps.append({"op": "upscale", "why": "поднять разрешение и детальность",
+                      "params": {"scale": st["esrgan_scale"],
+                                 "model": st["esrgan_model"],
+                                 "detail_keep": st["detail_keep"]}})
+    elif st["line_clean"] and not good:
+        steps.append({"op": "line_clean",
+                      "why": "ровные линии без роста пикселей (флэт-арт)",
+                      "params": {}})
+    recipe = {"name": "auto", "source": os.path.basename(path),
+              "steps": steps}
+    try:
+        from .ops import recipe_cost
+        g, l = recipe_cost(steps, out_frames)
+        recipe["est"] = {"frames": out_frames, "gpu_min": round(g / 60, 1),
+                         "laptop_min": round(l / 60, 1)}
+    except Exception:
+        pass
+
+    return {"settings": st, "reasons": reasons, "recipe": recipe,
             "signals": {**s, "flat": round(flat, 2), "sharp": round(sharp, 2)}}

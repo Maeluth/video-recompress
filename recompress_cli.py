@@ -261,6 +261,39 @@ def cmd_ops(args):
         print(rep)
 
 
+def cmd_prescribe(args):
+    """Советник: анализ -> объяснения -> рецепт (можно править руками)."""
+    import json
+    from videotools import advisor
+    r = advisor.prescribe(args.input)
+    print("=== диагноз ===")
+    for i, x in enumerate(r["reasons"], 1):
+        print(f"  {i}. {x}")
+    print("=== рецепт ===")
+    print(json.dumps(r["recipe"], ensure_ascii=False, indent=2))
+    out = args.output or (os.path.splitext(args.input)[0] + "_recipe.json")
+    with open(out, "w", encoding="utf-8") as f:
+        json.dump(r["recipe"], f, ensure_ascii=False, indent=2)
+    print("сохранено:", out)
+
+
+def cmd_apply(args):
+    """Исполнение рецепта (json) поверх файла — свободная композиция операций."""
+    import json
+    from videotools import ops as ops_mod
+    with open(args.recipe, encoding="utf-8") as f:
+        rec = json.load(f)
+    steps = rec.get("steps", rec if isinstance(rec, list) else [])
+    src = args.input or rec.get("source")
+    def prog2(pct, eta=""):
+        print(f"\r  {pct:.0f}% {eta}", end="", flush=True)
+    out, rep = ops_mod.run_recipe(src, args.output, steps,
+                                  on_log=lambda m: print(m), progress=prog2)
+    print()
+    if out:
+        print("готово:", out)
+
+
 def cmd_diagnose(args):
     print(diagnose(args.input))
 
@@ -430,6 +463,17 @@ def main():
     op.add_argument("--model", default="realesr-animevideov3", help="для upscale")
     op.add_argument("--keep", type=int, default=45, help="% оригинала для upscale")
 
+    # prescribe / apply — советник и исполнитель рецептов (этап B)
+    pr = sub.add_parser("prescribe",
+                        help="Анализ -> объяснения -> рецепт (JSON, правится руками)")
+    pr.add_argument("input")
+    pr.add_argument("-o", "--output", help="куда сохранить рецепт")
+
+    ap = sub.add_parser("apply", help="Исполнить рецепт JSON над файлом")
+    ap.add_argument("recipe")
+    ap.add_argument("input")
+    ap.add_argument("-o", "--output", required=True)
+
     args = parser.parse_args()
 
     if not args.command:
@@ -442,6 +486,7 @@ def main():
          "extract-audio": cmd_extract_audio, "watermark": cmd_watermark,
          "diagnose": cmd_diagnose, "audio": cmd_audio,
          "enhance": cmd_enhance, "neural": cmd_neural, "op": cmd_ops,
+         "prescribe": cmd_prescribe, "apply": cmd_apply,
          "stabilize": cmd_stabilize,
          "reverse": cmd_reverse, "rotate": cmd_rotate,
          "flip": cmd_flip, "resize": cmd_resize,
