@@ -2715,9 +2715,10 @@ if {esc}ERRORLEVEL{esc}{esc} NEQ 0 (
         self.nr_emodel_cb.pack(side="left", padx=6)
         self.nr_emodel_cb.bind("<<ComboboxSelected>>",
                                lambda e: self._nr_model_hint())
-        self.nr_emodel_hint = ttk.Label(f4, text="", font=("Segoe UI", 8),
-                                        foreground="#888")
-        self.nr_emodel_hint.pack(side="left", padx=8)
+        self.nr_emodel_hint = ttk.Label(f4, text="", font=("Segoe UI", 9))
+        self.nr_emodel_hint.pack(side="left", padx=(8, 2))
+        self.nr_emodel_status = ttk.Label(f4, text="", font=("Segoe UI", 9, "bold"))
+        self.nr_emodel_status.pack(side="left")
         self._nr_model_hint()
         ttk.Label(f4, text="Сохранение оригинала:").pack(side="left", padx=(12, 0))
         self.nr_keep = tk.IntVar(value=35)
@@ -2730,6 +2731,7 @@ if {esc}ERRORLEVEL{esc}{esc} NEQ 0 (
         cl = ttk.LabelFrame(tab, text="Откуда брать улучшение", padding=6)
         cl.grid(row=7, column=0, columnspan=3, sticky="ew", padx=12, pady=4)
         cmode = ttk.Frame(cl); cmode.pack(fill="x", pady=(0, 2))
+        self._nr_mode_row = cmode
         self.nr_mode = tk.StringVar(value="hybrid")
         ttk.Radiobutton(cmode, text="Только локальные движки (без интернета и ключей)",
                         variable=self.nr_mode, value="local",
@@ -2779,12 +2781,14 @@ if {esc}ERRORLEVEL{esc}{esc} NEQ 0 (
         ttk.Button(bf, text="Восстановить", command=self._nr_run).pack(side="left", padx=8)
         ttk.Button(bf, text="Отмена",
                    command=lambda: setattr(self, "cancel_flag", True)).pack(side="left", padx=8)
+        ttk.Button(bf, text="Очистить журнал", command=self._nr_clear_log)\
+            .pack(side="right")
 
         # Лог
-        self.nr_log = tk.Text(tab, height=8, width=70, font=("Consolas", 8),
+        self.nr_log = tk.Text(tab, height=5, width=70, font=("Consolas", 8),
                               state="disabled")
         self.nr_log.grid(row=9, column=0, columnspan=3, sticky="nsew", padx=12, pady=(4, 8))
-        tab.rowconfigure(8, weight=1)
+        tab.rowconfigure(9, weight=1)
 
     # --- handlers ---
 
@@ -2805,9 +2809,11 @@ if {esc}ERRORLEVEL{esc}{esc} NEQ 0 (
                 avail = ai_tools.esrgan_available_models() or []
             except Exception:
                 avail = []
-            txt += ("  •  установлена" if (not avail or m in avail)
-                    else "  •  не установлена — при запуске возьмём имеющуюся")
-            self.nr_emodel_hint.configure(text=txt)
+            has = (not avail) or (m in avail) or (m + "-x4" in avail)
+            self.nr_emodel_hint.configure(text=txt, foreground="#d6d6d6")
+            self.nr_emodel_status.configure(
+                text="✓ установлена" if has else "⚠ не установлена — возьмём имеющуюся",
+                foreground="#3fbf5f" if has else "#e0a030")
         except Exception:
             pass
 
@@ -2815,18 +2821,20 @@ if {esc}ERRORLEVEL{esc}{esc} NEQ 0 (
         on = self.nr_mode.get() == "hybrid"
         body = getattr(self, "_nr_cloud_body", None)
         if body is not None:
-            stack = [body]
-            while stack:
-                w = stack.pop()
-                try:
-                    stack.extend(w.winfo_children())
-                except Exception:
-                    pass
-                try:
-                    w.state(["disabled"] if not on else ["!disabled"])
-                except Exception:
-                    pass
+            if on:
+                if not body.winfo_ismapped():
+                    body.pack(fill="x", after=self._nr_mode_row)
+            else:
+                body.pack_forget()
         self._nr_model_hint()
+
+    def _nr_clear_log(self):
+        try:
+            self.nr_log.configure(state="normal")
+            self.nr_log.delete("1.0", "end")
+            self.nr_log.configure(state="disabled")
+        except Exception:
+            pass
 
     def _nr_refresh_engines(self):
         st = ai_tools.engines_status()
