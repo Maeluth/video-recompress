@@ -2720,16 +2720,22 @@ if {esc}ERRORLEVEL{esc}{esc} NEQ 0 (
         self.nr_emodel_status = ttk.Label(f4, text="", font=("Segoe UI", 9, "bold"))
         self.nr_emodel_status.pack(side="left")
         self._nr_model_hint()
-        ttk.Label(f4, text="Сохранение оригинала:").pack(side="left", padx=(12, 0))
+
+        # «Сохранение оригинала» — отдельной строкой, иначе слайдер уезжал за край
+        self.nr_keep_row = ttk.Frame(tab)
+        self.nr_keep_row.grid(row=7, column=0, columnspan=3, sticky="w", padx=12, pady=2)
+        ttk.Label(self.nr_keep_row, text="Сохранение оригинала:").pack(side="left")
         self.nr_keep = tk.IntVar(value=35)
-        ttk.Scale(f4, from_=0, to=80, variable=self.nr_keep, orient="horizontal", length=100,
-                  command=lambda v: self.nr_keep_lbl.configure(text=f"{int(float(v))}%")).pack(side="left", padx=4)
-        self.nr_keep_lbl = ttk.Label(f4, text="35%", width=4)
+        self.nr_keep_lbl = ttk.Label(self.nr_keep_row, text="35%", width=4)
+        ttk.Scale(self.nr_keep_row, from_=0, to=80, variable=self.nr_keep,
+                  orient="horizontal", length=200,
+                  command=lambda v: self.nr_keep_lbl.configure(
+                      text=f"{int(float(v))}%")).pack(side="left", padx=6)
         self.nr_keep_lbl.pack(side="left")
 
         # Облачные настройки
         cl = ttk.LabelFrame(tab, text="Откуда брать улучшение", padding=6)
-        cl.grid(row=7, column=0, columnspan=3, sticky="ew", padx=12, pady=4)
+        cl.grid(row=8, column=0, columnspan=3, sticky="ew", padx=12, pady=4)
         cmode = ttk.Frame(cl); cmode.pack(fill="x", pady=(0, 2))
         self._nr_mode_row = cmode
         self.nr_mode = tk.StringVar(value="hybrid")
@@ -2774,7 +2780,7 @@ if {esc}ERRORLEVEL{esc}{esc} NEQ 0 (
 
         # Кнопки
         bf = ttk.Frame(tab)
-        bf.grid(row=8, column=0, columnspan=3, pady=6, padx=12, sticky="w")
+        bf.grid(row=9, column=0, columnspan=3, pady=6, padx=12, sticky="w")
         ttk.Button(bf, text="Автопилот (советник)", command=self._nr_autopilot)\
             .pack(side="left")
         ttk.Button(bf, text="Только анализ движения", command=self._nr_analyze).pack(side="left", padx=8)
@@ -2787,8 +2793,8 @@ if {esc}ERRORLEVEL{esc}{esc} NEQ 0 (
         # Лог
         self.nr_log = tk.Text(tab, height=5, width=70, font=("Consolas", 8),
                               state="disabled")
-        self.nr_log.grid(row=9, column=0, columnspan=3, sticky="nsew", padx=12, pady=(4, 8))
-        tab.rowconfigure(9, weight=1)
+        self.nr_log.grid(row=10, column=0, columnspan=3, sticky="nsew", padx=12, pady=(4, 8))
+        tab.rowconfigure(10, weight=1)
 
     # --- handlers ---
 
