@@ -44,7 +44,7 @@ from videotools import neural, ai_tools, cloud_flf2v
 from videotools.motion import analyze_video, print_report
 
 WINDOW_TITLE = "Video Toolkit |\\T/| Maeluth"
-WINDOW_SIZE = "780x700"
+WINDOW_SIZE = "1180x760"
 
 
 class App:
@@ -52,8 +52,12 @@ class App:
         self.root = root
         self.root.title(WINDOW_TITLE)
         self.root.geometry(WINDOW_SIZE)
+        try:
+            self.root.state("zoomed")   # 18 вкладкам нужен полный экран
+        except Exception:
+            pass
         self.root.resizable(True, True)
-        self.root.minsize(780, 600)
+        self.root.minsize(1240, 640)
         self.cancel_flag = False
         self.ffmpeg_ok = False
         self.dev_mode = False
@@ -95,6 +99,17 @@ class App:
             sv_ttk.set_theme("light")
         else:  # system
             sv_ttk.set_theme("dark" if self._system_dark else "light")
+        # Sun Valley перерисовывает layout'ы — нативные вкладки прячем ПОСЛЕ темы,
+        # навигация — собственной полосой (полный контроль ширины/шрифта)
+        try:
+            st = ttk.Style()
+            st.layout("Hidden.TNotebook.Tab", [])
+        except Exception:
+            pass
+        try:
+            self._refresh_tabstrip()
+        except Exception:
+            pass
         self._update_theme_buttons()
 
     def _set_theme(self, mode):
@@ -386,7 +401,14 @@ class App:
         style = ttk.Style()
         style.layout("Hidden.TNotebook.Tab", [])
         self.notebook = ttk.Notebook(self.root, style="Hidden.TNotebook")
-        self.notebook.pack(fill="both", expand=True, padx=8, pady=(4, 0))
+        try:
+            self.style.configure("Hidden.TNotebook.Tab", padding=[7, 5],
+                                 font=("Segoe UI", 9))
+            self.style.configure("TNotebook.Tab", padding=[7, 5],
+                                 font=("Segoe UI", 9))
+        except Exception:
+            pass
+        self.notebook.pack(fill="both", expand=True, padx=8, pady=(0, 0))
         self._tab_compress()
         self._tab_trim()
         self._tab_concat()
@@ -405,6 +427,9 @@ class App:
         self._tab_enhance()
         self._tab_upscale()
         self._tab_neural()
+
+        # Полоса вкладок — когда все вкладки созданы
+        self._build_tabstrip()
 
         # Горячие клавиши
         self.root.bind("<Control-Key-1>", lambda e: self._switch_tab(0))
@@ -665,6 +690,47 @@ class App:
     # ==================================================================
     # Tab 1: Сжатие
     # ==================================================================
+    def _build_tabstrip(self):
+        """Своя полоса вкладок: нативные ttk-вкладки тема режет по ~5 символов."""
+        names = []
+        for i in range(int(self.notebook.index("end"))):
+            names.append(self.notebook.tab(i, "text"))
+        # "Видео | Инструменты..." группировать не будем — просто компактный ряд
+        self._ts_frame = tk.Frame(self.root)
+        self._ts_frame.pack(fill="x", padx=8, pady=(4, 0), before=self.notebook)
+        self._ts_labels = []
+        for i, nm in enumerate(names):
+            lb = tk.Label(self._ts_frame, text=nm, font=("Segoe UI", 10), padx=9, pady=4,
+                          cursor="hand2")
+            lb.pack(side="left")
+            lb.bind("<Button-1>", lambda e, k=i: self.notebook.select(k))
+            self._ts_labels.append(lb)
+        self.notebook.bind("<<NotebookTabChanged>>",
+                           lambda e: self._refresh_tabstrip())
+        self._refresh_tabstrip()
+
+    def _refresh_tabstrip(self):
+        if not getattr(self, "_ts_labels", None):
+            return
+        try:
+            dark = (self.theme_var.get() == "dark") or (
+                self.theme_var.get() == "system" and self._system_dark)
+        except Exception:
+            dark = True
+        bg_off = "#2b2b2b" if dark else "#e8e8e8"
+        fg_off = "#d8d8d8" if dark else "#404040"
+        bg_on = "#2f6fb0"
+        fg_on = "#ffffff"
+        cur = None
+        try:
+            cur = int(self.notebook.index("current") if str(self.notebook.index("end")) != "0" else None)
+        except Exception:
+            cur = None
+        for i, lb in enumerate(self._ts_labels):
+            on = (i == cur)
+            lb.configure(bg=bg_on if on else bg_off, fg=fg_on if on else fg_off)
+        self._ts_frame.configure(bg=self.root.cget("bg"))
+
     def _tab_compress(self):
         tab = ttk.Frame(self.notebook)
         self.notebook.add(tab, text="Сжатие")
@@ -849,7 +915,7 @@ class App:
     # Tab 2: Обрезка  (сокращённо)
     # ==================================================================
     def _tab_trim(self):
-        tab = ttk.Frame(self.notebook); self.notebook.add(tab, text="Обрезка")
+        tab = ttk.Frame(self.notebook); self.notebook.add(tab, text="Резка")
         tab.columnconfigure(0, weight=1)
         self.tr_file = self._drop_entry(tab, 0, label="Видео:")
         f = ttk.Frame(tab); f.grid(row=1, column=0, columnspan=3, sticky="w", padx=12, pady=4)
@@ -989,7 +1055,7 @@ class App:
     # Tab 5: Конвертация
     # ==================================================================
     def _tab_convert(self):
-        tab = ttk.Frame(self.notebook); self.notebook.add(tab, text="Конв.")
+        tab = ttk.Frame(self.notebook); self.notebook.add(tab, text="Формат")
         tab.columnconfigure(0, weight=1)
         self.cv_file = self._drop_entry(tab, 0, label="Видео:")
         self.cv_simple = ttk.Frame(tab); self.cv_simple.grid(row=1, column=0, columnspan=3, sticky="w", padx=12, pady=4)
@@ -1107,7 +1173,7 @@ class App:
     # Tab 6: Водяной знак
     # ==================================================================
     def _tab_watermark(self):
-        tab = ttk.Frame(self.notebook); self.notebook.add(tab, text="Вод. знак")
+        tab = ttk.Frame(self.notebook); self.notebook.add(tab, text="Знак")
         tab.columnconfigure(0, weight=1)
         self.wm_file = self._drop_entry(tab, 0, label="Видео:")
         mf = ttk.Frame(tab); mf.grid(row=1, column=0, columnspan=3, sticky="w", padx=12, pady=4)
@@ -1251,7 +1317,7 @@ class App:
     # Tab 8: Сравнение качества
     # ==================================================================
     def _tab_compare(self):
-        tab = ttk.Frame(self.notebook); self.notebook.add(tab, text="Сравнение")
+        tab = ttk.Frame(self.notebook); self.notebook.add(tab, text="Сравн.")
         tab.columnconfigure(0, weight=1); tab.columnconfigure(1, weight=1)
 
         ttk.Label(tab, text="Исходное видео:").grid(row=0, column=0, sticky="w", padx=12, pady=(8,2))
@@ -1540,7 +1606,7 @@ class App:
 
     def _tab_geometry(self):
         tab = ttk.Frame(self.notebook)
-        self.notebook.add(tab, text="Геометрия")
+        self.notebook.add(tab, text="Геом.")
         tab.columnconfigure(0, weight=1)
 
         self.geo_file = self._drop_entry(tab, 0, label="Видео:")
@@ -1861,7 +1927,7 @@ class App:
 
     def _tab_subtitles(self):
         tab = ttk.Frame(self.notebook)
-        self.notebook.add(tab, text="Субтитры")
+        self.notebook.add(tab, text="Титры")
         tab.columnconfigure(0, weight=1)
 
         self.sb_file = self._drop_entry(tab, 0, label="Видео:")
@@ -2027,7 +2093,7 @@ class App:
 
     def _tab_chroma(self):
         tab = ttk.Frame(self.notebook)
-        self.notebook.add(tab, text="Хромакей")
+        self.notebook.add(tab, text="Хрома")
         tab.columnconfigure(0, weight=1)
 
         self.ch_file = self._drop_entry(tab, 0, label="Видео:")
@@ -2108,7 +2174,7 @@ class App:
 
     def _tab_enhance(self):
         tab = ttk.Frame(self.notebook)
-        self.notebook.add(tab, text="Конструктор")
+        self.notebook.add(tab, text="Констр.")
         tab.columnconfigure(0, weight=1)
 
         self.en_file = self._drop_entry(tab, 0, label="Видео:")
@@ -2569,8 +2635,8 @@ if {esc}ERRORLEVEL{esc}{esc} NEQ 0 (
         eng.grid(row=1, column=0, columnspan=3, sticky="ew", padx=12, pady=4)
         self.nr_eng_lbl = ttk.Label(eng, text="", font=("Segoe UI", 9))
         self.nr_eng_lbl.pack(side="left")
-        ttk.Button(eng, text="Скачать движки (~60 МБ)", command=self._nr_install_engines)\
-            .pack(side="right")
+        self.nr_eng_btn = ttk.Button(eng, text="Скачать движки (~60 МБ)",
+                                     command=self._nr_install_engines)
         self._nr_refresh_engines()
 
         # Параметры интерполяции
@@ -2585,12 +2651,12 @@ if {esc}ERRORLEVEL{esc}{esc} NEQ 0 (
         f2 = ttk.Frame(tab)
         f2.grid(row=3, column=0, columnspan=3, sticky="w", padx=12, pady=2)
         self.nr_enhance = tk.BooleanVar(value=True)
-        ttk.Checkbutton(f2, text="Покадровое улучшение (Real-ESRGAN)", variable=self.nr_enhance)\
+        ttk.Checkbutton(f2, text="Улучшать кадр (ESRGAN)", variable=self.nr_enhance)\
             .pack(side="left")
         self.nr_ease = tk.BooleanVar(value=True)
-        ttk.Checkbutton(f2, text="Живое движение (сплайн скорости)", variable=self.nr_ease)\
+        ttk.Checkbutton(f2, text="Живое движение", variable=self.nr_ease)\
             .pack(side="left", padx=(14, 0))
-        ttk.Label(f2, text="охват:").pack(side="left", padx=(6, 2))
+        ttk.Label(f2, text="захват:").pack(side="left", padx=(6, 2))
         self.nr_espan = tk.StringVar(value="3")
         ttk.Combobox(f2, textvariable=self.nr_espan,
                      values=["1", "2", "3", "4"], state="readonly", width=3).pack(side="left")
@@ -2601,23 +2667,28 @@ if {esc}ERRORLEVEL{esc}{esc} NEQ 0 (
                       text=f"{int(float(v))}%")).pack(side="left")
         self.nr_str_lbl = ttk.Label(f2, text="75%", width=4)
         self.nr_str_lbl.pack(side="left")
-        self.nr_hold = tk.BooleanVar(value=True)
-        ttk.Checkbutton(f2, text="Сжатие пауз источника",
-                        variable=self.nr_hold).pack(side="left", padx=(10, 0))
-        ttk.Label(f2, text="холд ≥").pack(side="left", padx=(4, 2))
-        self.nr_holdmin = tk.IntVar(value=3)
-        tk.Spinbox(f2, from_=1, to=8, textvariable=self.nr_holdmin, width=3).pack(side="left")
-        self.nr_lclean = tk.BooleanVar(value=True)
-        ttk.Checkbutton(f2, text="Чистка линий без роста (если нет ESRGAN)",
-                        variable=self.nr_lclean).pack(side="left", padx=(10, 0))
-        ttk.Label(f2, text=" x").pack(side="left", padx=(8, 0))
+        ttk.Label(f2, text="увел. x").pack(side="left", padx=(10, 0))
         self.nr_escale = tk.StringVar(value="2")
         ttk.Combobox(f2, textvariable=self.nr_escale, values=["2", "4"],
                      state="readonly", width=4).pack(side="left", padx=2)
 
+        f2b = ttk.Frame(tab)
+        f2b.grid(row=4, column=0, columnspan=3, sticky="w", padx=12, pady=2)
+        self.nr_hold = tk.BooleanVar(value=True)
+        ttk.Checkbutton(f2b, text="Сжимать паузы",
+                        variable=self.nr_hold).pack(side="left")
+        ttk.Label(f2b, text="минимум кадров:").pack(side="left", padx=(4, 2))
+        self.nr_holdmin = tk.IntVar(value=3)
+        tk.Spinbox(f2b, from_=1, to=8, textvariable=self.nr_holdmin, width=3).pack(side="left")
+        self.nr_lclean = tk.BooleanVar(value=True)
+        ttk.Checkbutton(f2b, text="Чистить линии (без роста)",
+                        variable=self.nr_lclean).pack(side="left", padx=(14, 0))
+        ttk.Label(f2b, text="(последнее — для рисованной/плоской графики)",
+                  font=("Segoe UI", 8), foreground="#888").pack(side="left", padx=6)
+
         # Бюджет автоматики (умная маршрутизация цена/качество)
         f3 = ttk.Frame(tab)
-        f3.grid(row=4, column=0, columnspan=3, sticky="w", padx=12, pady=4)
+        f3.grid(row=5, column=0, columnspan=3, sticky="w", padx=12, pady=4)
         ttk.Label(f3, text="Автоматика:").pack(side="left")
         self.nr_budget = tk.StringVar(value="balanced")
         for val, lab in [("eco", "экономно (RIFE)"), ("balanced", "баланс"), ("max", "максимум качества")]:
@@ -2627,7 +2698,7 @@ if {esc}ERRORLEVEL{esc}{esc} NEQ 0 (
 
         # ESRGAN: модель + сохранение деталей
         f4 = ttk.Frame(tab)
-        f4.grid(row=5, column=0, columnspan=3, sticky="w", padx=12, pady=2)
+        f4.grid(row=6, column=0, columnspan=3, sticky="w", padx=12, pady=2)
         ttk.Label(f4, text="Модель ESRGAN:").pack(side="left")
         self.nr_emodel = tk.StringVar(value="realesr-animevideov3")
         ttk.Combobox(f4, textvariable=self.nr_emodel,
@@ -2642,7 +2713,7 @@ if {esc}ERRORLEVEL{esc}{esc} NEQ 0 (
 
         # Облачные настройки
         cl = ttk.LabelFrame(tab, text="Облачная модель (свой API-ключ провайдера)", padding=6)
-        cl.grid(row=6, column=0, columnspan=3, sticky="ew", padx=12, pady=4)
+        cl.grid(row=7, column=0, columnspan=3, sticky="ew", padx=12, pady=4)
         cfg = cloud_flf2v.load_config()
         crow = ttk.Frame(cl); crow.pack(fill="x")
         ttk.Label(crow, text="Модель:").pack(side="left")
@@ -2670,7 +2741,7 @@ if {esc}ERRORLEVEL{esc}{esc} NEQ 0 (
 
         # Кнопки
         bf = ttk.Frame(tab)
-        bf.grid(row=7, column=0, columnspan=3, pady=6, padx=12, sticky="w")
+        bf.grid(row=8, column=0, columnspan=3, pady=6, padx=12, sticky="w")
         ttk.Button(bf, text="Автопилот (советник)", command=self._nr_autopilot)\
             .pack(side="left")
         ttk.Button(bf, text="Только анализ движения", command=self._nr_analyze).pack(side="left", padx=8)
@@ -2681,16 +2752,25 @@ if {esc}ERRORLEVEL{esc}{esc} NEQ 0 (
         # Лог
         self.nr_log = tk.Text(tab, height=8, width=70, font=("Consolas", 8),
                               state="disabled")
-        self.nr_log.grid(row=8, column=0, columnspan=3, sticky="nsew", padx=12, pady=(4, 8))
+        self.nr_log.grid(row=9, column=0, columnspan=3, sticky="nsew", padx=12, pady=(4, 8))
         tab.rowconfigure(8, weight=1)
 
     # --- handlers ---
 
     def _nr_refresh_engines(self):
         st = ai_tools.engines_status()
-        e1 = "✅ ESRGAN" if st["esrgan"] else "❌ ESRGAN"
-        e2 = "✅ RIFE" if st["rife"] else "❌ RIFE"
-        self.nr_eng_lbl.configure(text=f"{e1}   {e2}   (Vulkan, работают на Intel/AMD/NVIDIA)")
+        if st["rife"] and st["esrgan"]:
+            self.nr_eng_lbl.configure(
+                text="✅ Всё на месте, докачивать не нужно:   RIFE — делает движение "
+                     "плавным (новые кадры)   •   ESRGAN — делает кадр резче и крупнее")
+            self.nr_eng_btn.pack_forget()
+        else:
+            miss = [n for n, k in (("RIFE (плавность)", "rife"),
+                                   ("ESRGAN (резкость)", "esrgan")) if not st[k]]
+            self.nr_eng_lbl.configure(
+                text="Не хватает: " + ", ".join(miss) +
+                     " — нажмите кнопку справа (один раз, ~60 МБ)")
+            self.nr_eng_btn.pack(side="right")
 
     def _nr_install_engines(self):
         def target():
@@ -2823,6 +2903,10 @@ if {esc}ERRORLEVEL{esc}{esc} NEQ 0 (
                     self._nr_log_line("=== Что увидел советник ===")
                     for reason in r["reasons"]:
                         self._nr_log_line("  • " + reason)
+                    friendly = {"interpolate": "верну плавность движения",
+                                "upscale": "подниму чёткость/разрешение",
+                                "line_clean": "выровняю линии (без раздувания)",
+                                "denoise": "уберу дрожь и шум"}
                     sig = r["signals"]
                     self._nr_log_line(
                         f"  [плоскостность={sig.get('flat')} "
@@ -2831,24 +2915,16 @@ if {esc}ERRORLEVEL{esc}{esc} NEQ 0 (
                         f"VFR={'да' if sig.get('vfr') else 'нет'}]")
                     rec = r.get("recipe") or {}
                     steps = rec.get("steps", [])
-                    self._nr_log_line("=== Рецепт (можно править вручную) ===")
+                    self._nr_log_line("=== Что сделаю (можно править руками) ===")
                     if not steps:
-                        self._nr_log_line("  пуст — источник качественный, "
-                                          "вмешательство не нужно")
-                    for i, s in enumerate(steps, 1):
-                        w = s.get("why", "")
-                        self._nr_log_line(f"  {i}. {s['op']}"
-                                          + (f" — {w}" if w else "")
-                                          + (f"  {s.get('params')}"
-                                             if s.get("params") else ""))
-                    est = rec.get("est")
-                    if est:
-                        self._nr_log_line(
-                            f"  смета: ~{est.get('frames')} кадров, "
-                            f"GPU ~{est.get('gpu_min')} мин, "
-                            f"ноутбук ~{est.get('laptop_min')} мин")
-                    self._nr_log_line("Настройки применены к полям — жми "
-                                      "«Восстановить» или правь вручную.")
+                        self._nr_log_line("  Ничего — видео хорошее, трогать не нужно")
+                    for i, st_ in enumerate(steps, 1):
+                        op_f = friendly.get(st_["op"], st_["op"])
+                        self._nr_log_line(f"  {i}. {op_f}   ({st_['op']})")
+                        if st_.get("why"):
+                            self._nr_log_line(f"      зачем: {st_['why']}")
+                    self._nr_log_line("Поля вкладки уже настроены под этот план — "
+                                      "жми «Восстановить» или меняй как хочешь.")
                     self.progress.configure(value=100)
                     self.status_var.set("Советник применил рекомендации")
 
