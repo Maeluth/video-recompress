@@ -2700,10 +2700,25 @@ if {esc}ERRORLEVEL{esc}{esc} NEQ 0 (
         f4 = ttk.Frame(tab)
         f4.grid(row=6, column=0, columnspan=3, sticky="w", padx=12, pady=2)
         ttk.Label(f4, text="Модель ESRGAN:").pack(side="left")
-        self.nr_emodel = tk.StringVar(value="realesr-animevideov3")
-        ttk.Combobox(f4, textvariable=self.nr_emodel,
-                     values=["realesr-animevideov3", "realesrgan-x4plus", "realesrgan-x4plus-anime"],
-                     state="readonly", width=22).pack(side="left", padx=6)
+        self._esr_known = ["realesr-animevideov3", "realesrgan-x4plus",
+                           "realesrgan-x4plus-anime"]
+        try:
+            _avail = ai_tools.esrgan_available_models() or []
+        except Exception:
+            _avail = []
+        _vals = ([m for m in self._esr_known if m in _avail] +
+                 [m for m in self._esr_known if m not in _avail] +
+                 [m for m in _avail if m not in self._esr_known])
+        self.nr_emodel = tk.StringVar(value=_vals[0] if _vals else "realesrgan-x4plus")
+        self.nr_emodel_cb = ttk.Combobox(f4, textvariable=self.nr_emodel,
+                                         values=_vals, state="readonly", width=22)
+        self.nr_emodel_cb.pack(side="left", padx=6)
+        self.nr_emodel_cb.bind("<<ComboboxSelected>>",
+                               lambda e: self._nr_model_hint())
+        self.nr_emodel_hint = ttk.Label(f4, text="", font=("Segoe UI", 8),
+                                        foreground="#888")
+        self.nr_emodel_hint.pack(side="left", padx=8)
+        self._nr_model_hint()
         ttk.Label(f4, text="Сохранение оригинала:").pack(side="left", padx=(12, 0))
         self.nr_keep = tk.IntVar(value=35)
         ttk.Scale(f4, from_=0, to=80, variable=self.nr_keep, orient="horizontal", length=100,
@@ -2712,10 +2727,22 @@ if {esc}ERRORLEVEL{esc}{esc} NEQ 0 (
         self.nr_keep_lbl.pack(side="left")
 
         # Облачные настройки
-        cl = ttk.LabelFrame(tab, text="Облачная модель (свой API-ключ провайдера)", padding=6)
+        cl = ttk.LabelFrame(tab, text="Откуда брать улучшение", padding=6)
         cl.grid(row=7, column=0, columnspan=3, sticky="ew", padx=12, pady=4)
+        cmode = ttk.Frame(cl); cmode.pack(fill="x", pady=(0, 2))
+        self.nr_mode = tk.StringVar(value="hybrid")
+        ttk.Radiobutton(cmode, text="Только локальные движки (без интернета и ключей)",
+                        variable=self.nr_mode, value="local",
+                        command=self._nr_mode_toggle).pack(side="left")
+        ttk.Radiobutton(cmode, text="Локально + облако для сложных мест",
+                        variable=self.nr_mode, value="hybrid",
+                        command=self._nr_mode_toggle).pack(side="left", padx=12)
+        ttk.Label(cmode, text="(облако = твой API-ключ провайдера, ~$0.02–0.30 за кусок)",
+                  font=("Segoe UI", 8), foreground="#888").pack(side="left")
+        self._nr_cloud_body = ttk.Frame(cl)
+        self._nr_cloud_body.pack(fill="x")
         cfg = cloud_flf2v.load_config()
-        crow = ttk.Frame(cl); crow.pack(fill="x")
+        crow = ttk.Frame(self._nr_cloud_body); crow.pack(fill="x")
         ttk.Label(crow, text="Модель:").pack(side="left")
         self.nr_model = tk.StringVar(value=cfg.get("model_id", "fal/wan-flf2v"))
         model_names = [m["label"] for m in cloud_flf2v.catalog()]
@@ -2726,18 +2753,22 @@ if {esc}ERRORLEVEL{esc}{esc} NEQ 0 (
         self.nr_model_combo.pack(side="left", padx=6)
         self._nr_model_ids = model_ids
 
-        crow2 = ttk.Frame(cl); crow2.pack(fill="x", pady=(4, 0))
+        crow2 = ttk.Frame(self._nr_cloud_body); crow2.pack(fill="x", pady=(4, 0))
         ttk.Label(crow2, text="API-ключ:").pack(side="left")
         self.nr_key = tk.StringVar(value=cfg.get("api_key", ""))
-        ttk.Entry(crow2, textvariable=self.nr_key, show="*", width=40).pack(side="left", padx=6)
-        ttk.Button(crow2, text="Сохранить", command=self._nr_save_cfg).pack(side="left")
+        self.nr_key_entry = ttk.Entry(crow2, textvariable=self.nr_key, show="*", width=40)
+        self.nr_key_entry.pack(side="left", padx=6)
+        self.nr_save_btn = ttk.Button(crow2, text="Сохранить", command=self._nr_save_cfg)
+        self.nr_save_btn.pack(side="left")
         self.nr_key_status = ttk.Label(crow2, text="", font=("Segoe UI", 8))
         self.nr_key_status.pack(side="left", padx=8)
 
-        crow3 = ttk.Frame(cl); crow3.pack(fill="x", pady=(4, 0))
+        crow3 = ttk.Frame(self._nr_cloud_body); crow3.pack(fill="x", pady=(4, 0))
         ttk.Label(crow3, text="Промпт движения (опц.):").pack(side="left")
         self.nr_prompt = tk.StringVar(value="")
-        ttk.Entry(crow3, textvariable=self.nr_prompt, width=50).pack(side="left", padx=6)
+        self.nr_prompt_entry = ttk.Entry(crow3, textvariable=self.nr_prompt, width=50)
+        self.nr_prompt_entry.pack(side="left", padx=6)
+        self._nr_mode_toggle()
 
         # Кнопки
         bf = ttk.Frame(tab)
@@ -2756,6 +2787,46 @@ if {esc}ERRORLEVEL{esc}{esc} NEQ 0 (
         tab.rowconfigure(8, weight=1)
 
     # --- handlers ---
+
+    ESR_HINTS = {
+        "realesr-animevideov3":
+            "мягкая аниме-модель: мультики и графика — самый бережный вариант",
+        "realesrgan-x4plus":
+            "фото-модель: съёмка и игра; на плоской графике даёт «мазок»",
+        "realesrgan-x4plus-anime":
+            "резкий аниме-вариант: контурнее, но жёстче к цветам",
+    }
+
+    def _nr_model_hint(self):
+        try:
+            m = self.nr_emodel.get()
+            txt = self.ESR_HINTS.get(m, "пользовательская модель")
+            try:
+                avail = ai_tools.esrgan_available_models() or []
+            except Exception:
+                avail = []
+            txt += ("  •  установлена" if (not avail or m in avail)
+                    else "  •  не установлена — при запуске возьмём имеющуюся")
+            self.nr_emodel_hint.configure(text=txt)
+        except Exception:
+            pass
+
+    def _nr_mode_toggle(self):
+        on = self.nr_mode.get() == "hybrid"
+        body = getattr(self, "_nr_cloud_body", None)
+        if body is not None:
+            stack = [body]
+            while stack:
+                w = stack.pop()
+                try:
+                    stack.extend(w.winfo_children())
+                except Exception:
+                    pass
+                try:
+                    w.state(["disabled"] if not on else ["!disabled"])
+                except Exception:
+                    pass
+        self._nr_model_hint()
 
     def _nr_refresh_engines(self):
         st = ai_tools.engines_status()
@@ -2971,6 +3042,7 @@ if {esc}ERRORLEVEL{esc}{esc} NEQ 0 (
                     hold_compact=self.nr_hold.get(),
                     hold_min=int(self.nr_holdmin.get() or 3),
                     line_clean=self.nr_lclean.get(),
+                    allow_cloud=(self.nr_mode.get() == "hybrid"),
                     prompt=self.nr_prompt.get().strip(),
                     on_log=self._nr_log_line,
                     progress_callback=self._progress,

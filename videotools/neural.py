@@ -630,6 +630,7 @@ def neural_restore(input_path, output_path=None,
                    hold_compact=True,         # сжатие мёртвых пауз источника
                    hold_min=3,                # до скольки кадров укорачивать холд
                    line_clean=True,           # чистка линий без роста пикселей
+                   allow_cloud=True,          # false -> облако не зовём даже с ключом
                                               # (активна, когда ESRGAN не работал)
                    on_log=None,
                    progress_callback=None,
@@ -649,7 +650,7 @@ def neural_restore(input_path, output_path=None,
             progress_callback(p, m)
 
     engines = ai_tools.engines_status()
-    cloud_ready = cloud_flf2v.is_configured()
+    cloud_ready = bool(allow_cloud) and cloud_flf2v.is_configured()
 
     info = get_info(input_path)
     src_fps = float(info.get("fps") or 30) or 30
