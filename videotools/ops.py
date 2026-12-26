@@ -198,8 +198,40 @@ def op_line_clean(src, dst, on_log=None, progress=None, cancel_check=None):
 
 
 # ---------------------------------------------------------------------------
-# реестр (для CLI/конструктора/советника — этап B)
+# реестр (для CLI/конструктора/советника — этап B) + чужие домены
 # ---------------------------------------------------------------------------
+
+def _img_enhance_shim(src, dst, scale=2, model=None, detail_keep=45,
+                      on_log=None, progress=None, cancel_check=None):
+    from .imgops import image_enhance
+    return image_enhance(src, dst, scale=scale, model=model,
+                         detail_keep=detail_keep, on_log=on_log,
+                         progress=progress, cancel_check=cancel_check)
+
+
+def _img_clean_shim(src, dst, on_log=None, progress=None, cancel_check=None):
+    from .imgops import image_clean
+    return image_clean(src, dst, on_log=on_log, progress=progress,
+                       cancel_check=cancel_check)
+
+
+def _gen_img_shim(src, dst, prompt="", ref=None, width=512, height=512,
+                  steps=20, seed=-1, strength=0.6, negative="",
+                  on_log=None, progress=None, cancel_check=None):
+    from .imgops import generate_image
+    if ref and not os.path.isfile(ref):
+        raise FileNotFoundError(ref)
+    return generate_image(prompt, dst, ref=ref, width=width, height=height,
+                          steps=steps, seed=seed, strength=strength,
+                          negative=negative, on_log=on_log, progress=progress,
+                          cancel_check=cancel_check)
+
+
+def _audio_norm_shim(src, dst, target_i=-16.0, on_log=None, progress=None,
+                     cancel_check=None):
+    from .audio import audio_normalize_auto
+    return audio_normalize_auto(src, dst, target_i=target_i, on_log=on_log,
+                                progress=progress, cancel_check=cancel_check)
 
 OPS = {
     "denoise": dict(title="Временной денойз", fn=op_denoise,
@@ -217,7 +249,24 @@ OPS = {
                        needs="ffmpeg",
                        desc="bilateral+deband+cas: ровные линии без роста "
                             "пикселей — выбор для флэт-арти"),
+    "image_enhance": dict(title="Нейро-картинка", fn=_img_enhance_shim,
+                          needs="esrgan", domain="image",
+                          desc="Real-ESRGAN к фото/картинке + blend оригинала"),
+    "image_clean": dict(title="Чистка картинки", fn=_img_clean_shim,
+                        needs="ffmpeg", domain="image",
+                        desc="выровнять линии на изображении без роста"),
+    "generate_image": dict(title="Картинка из текста", fn=_gen_img_shim,
+                           needs="sd", domain="image",
+                           desc="промт -> картинка; +референс -> вариация "
+                                "(stable-diffusion.cpp, Vulkan, локально)"),
+    "audio_normalize": dict(title="Громкость в норму", fn=_audio_norm_shim,
+                            needs="ffmpeg", domain="audio",
+                            desc="двухпроходный loudnorm (видео или аудио), "
+                                 "цель обычно -16 LUFS"),
 }
+
+for _k in ("denoise", "interpolate", "upscale", "line_clean"):
+    OPS[_k].setdefault("domain", "video")
 
 
 # ---------------------------------------------------------------------------
@@ -277,3 +326,7 @@ def run_recipe(src, dst, steps, on_log=None, progress=None, cancel_check=None):
         return cur, "\n".join(reports)
     finally:
         shutil.rmtree(wd, ignore_errors=True)
+
+
+# домены для интерфейсов
+DOMAINS = {k: v.get('domain', 'video') for k, v in OPS.items()}

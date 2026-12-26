@@ -98,8 +98,106 @@ def has_rife():
     return rife_exe() is not None and rife_model_dir() is not None
 
 
+def sd_cli():
+    d = os.path.join(base_dir(), "sd")
+    want = ("sd-cli.exe", "sd-cli")
+    for root_, _dirs, files in os.walk(d):
+        for w in want:
+            if w in files:
+                return os.path.join(root_, w)
+    return None
+
+
+def sd_model_path():
+    d = os.path.join(base_dir(), "sd", "models")
+    if not os.path.isdir(d):
+        return None
+    for root_, _dirs, files in os.walk(d):
+        for f in sorted(files):
+            if f.endswith((".gguf", ".safetensors", ".ckpt", ".pth")):
+                return os.path.join(root_, f)
+    return None
+
+
+def has_sd():
+    return sd_cli() is not None
+
+
+SD_WIN_VULKAN_URL = ("https://github.com/leejet/stable-diffusion.cpp/releases/"
+                     "download/master-1307-0a45f1e/"
+                     "sd-master-0a45f1e-bin-win-vulkan-x64.zip")
+SD_LINUX_VULKAN_URL = ("https://github.com/leejet/stable-diffusion.cpp/releases/"
+                       "download/master-1307-0a45f1e/"
+                       "sd-master-0a45f1e-bin-Linux-Ubuntu-24.04-x86_64-vulkan.zip")
+SD_MODEL_URL = ("https://huggingface.co/stable-diffusion-v1-5/stable-diffusion-v1-5/"
+                "resolve/main/v1-5-pruned-emaonly.safetensors")
+
+
+def install_sd(progress_callback=None, cancel_check=None):
+    """Бинарники sd-cli/sd-server (Vulkan). Модель — отдельно, download_sd_model."""
+    if has_sd():
+        return True
+    bd = os.path.join(base_dir(), "sd")
+    os.makedirs(bd, exist_ok=True)
+    url = SD_WIN_VULKAN_URL if os.name == "nt" else SD_LINUX_VULKAN_URL
+    zp = os.path.join(bd, "sd.zip")
+    try:
+        if progress_callback:
+            progress_callback(5, "stable-diffusion.cpp (~33 МБ)...")
+        _download_any(url, zp, progress_callback, cancel_check)
+        import zipfile
+        with zipfile.ZipFile(zp) as z:
+            z.extractall(bd)
+        for root_, _d, files in os.walk(bd):
+            for f in files:
+                if f in ("sd-cli", "sd-server") or f.endswith((".so", ".dll")):
+                    try:
+                        os.chmod(os.path.join(root_, f), 0o755)
+                    except OSError:
+                        pass
+        os.remove(zp)
+        return has_sd()
+    finally:
+        if os.path.exists(zp):
+            try: os.remove(zp)
+            except OSError: pass
+
+
+def download_sd_model(progress_callback=None, cancel_check=None, url=None):
+    """~2 ГБ с докачкой по Range (уроки плохого сети). В sd/models/."""
+    d = os.path.join(base_dir(), "sd", "models")
+    os.makedirs(d, exist_ok=True)
+    dest = os.path.join(d, "v1-5-pruned-emaonly.safetensors")
+    if os.path.exists(dest) and os.path.getsize(dest) > 1_000_000:
+        return dest
+    u = url or SD_MODEL_URL
+    hdr = {"User-Agent": "VideoToolkit/2"}
+    pos = os.path.getsize(dest) if os.path.exists(dest) else 0
+    if pos:
+        hdr["Range"] = "bytes=%d-" % pos
+    req = urllib.request.Request(u, headers=hdr)
+    with urllib.request.urlopen(req, timeout=60) as resp:
+        total = pos + int(resp.headers.get("Content-Length") or 0)
+        mode = "ab" if pos else "wb"
+        got = pos
+        with open(dest, mode) as f:
+            while True:
+                if cancel_check and cancel_check():
+                    return None
+                chunk = resp.read(1024 * 512)
+                if not chunk:
+                    break
+                f.write(chunk)
+                got += len(chunk)
+                if progress_callback and total:
+                    progress_callback(int(got * 100 / total),
+                                      "модель SD1.5: %.0f/%.0f МБ" %
+                                      (got / 1048576, total / 1048576))
+    return dest
+
+
 def engines_status():
-    return {"esrgan": has_esrgan(), "rife": has_rife()}
+    return {"esrgan": has_esrgan(), "rife": has_rife(), "sd": has_sd()}
 
 
 # ---------------------------------------------------------------------------

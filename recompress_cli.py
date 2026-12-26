@@ -234,7 +234,8 @@ def cmd_ops(args):
     from videotools import ops as ops_mod
     if args.op == "list":
         for k, v in ops_mod.OPS.items():
-            print(f"{k:12s} [{v['needs']:6s}] {v['title']} — {v['desc']}")
+            print(f"{k:15s} [{v.get('domain','video'):5s}|{v['needs']:6s}] "
+                  f"{v['title']} — {v['desc']}")
         print("порядок-подсказка:", " -> ".join(ops_mod.ORDER))
         return
     if not args.input:
@@ -256,6 +257,19 @@ def cmd_ops(args):
                   prompt=args.prompt or "", antiflicker=args.antiflicker)
     elif name == "upscale":
         kw = dict(scale=args.scale, model=args.model, detail_keep=args.keep)
+    elif name == "image_enhance":
+        kw = dict(scale=args.scale, model=args.model or None,
+                  detail_keep=args.detail)
+    elif name == "generate_image":
+        try:
+            w, h = (int(x) for x in args.size.lower().split("x"))
+        except Exception:
+            w = h = 512
+        kw = dict(prompt=args.prompt, ref=args.ref, width=w, height=h,
+                  steps=args.steps, seed=args.seed, strength=args.strength,
+                  negative=args.negative)
+    elif name == "audio_normalize":
+        kw = dict(target_i=args.lufs)
     out, rep = entry["fn"](args.input, dst, on_log=lambda m: print("  " + m), **kw)
     if out:
         print("->", out)
@@ -450,7 +464,9 @@ def main():
     op = sub.add_parser("op",
                         help="Отдельная нейро-операция из реестра ops.OPS")
     op.add_argument("op", choices=["denoise", "interpolate", "upscale",
-                                   "lineclean", "list"])
+                                   "lineclean", "image_enhance",
+                                   "image_clean", "generate_image",
+                                   "audio_normalize", "list"])
     op.add_argument("input", nargs="?")
     op.add_argument("-o", "--output")
     op.add_argument("--fps", type=int, default=None, help="цель для interpolate")
@@ -461,12 +477,23 @@ def main():
     op.add_argument("--hold-min", type=int, default=3)
     op.add_argument("--no-pre", action="store_true", help="без PRE-денойза")
     op.add_argument("--budget", choices=["eco", "balanced", "max"], default="eco")
-    op.add_argument("--prompt", default="")
+    op.add_argument("--prompt", default="",
+                    help="текст: облачный промпт движения / промт генерации")
     op.add_argument("--scale", type=int, default=2, help="для upscale")
-    op.add_argument("--model", default="realesr-animevideov3", help="для upscale")
+    op.add_argument("--model", default="realesr-animevideov3",
+                    help="модель upscale/генерации")
     op.add_argument("--keep", type=int, default=45, help="% оригинала для upscale")
     op.add_argument("--antiflicker", action="store_true",
                     help="TTA анти-дрожание для interpolate")
+    op.add_argument("--ref", default=None, help="generate_image: референс-картинка")
+    op.add_argument("--size", default="512x512", help="generate_image: WxH")
+    op.add_argument("--steps", type=int, default=20, help="generate_image")
+    op.add_argument("--seed", type=int, default=-1, help="generate_image")
+    op.add_argument("--strength", type=float, default=0.6,
+                    help="generate_image: сила при референсе (0..1)")
+    op.add_argument("--negative", default="", help="generate_image")
+    op.add_argument("--lufs", type=float, default=-16.0, help="audio_normalize")
+    op.add_argument("--detail", type=int, default=45, help="% оригинала image_enhance")
 
     # prescribe / apply — советник и исполнитель рецептов (этап B)
     pr = sub.add_parser("prescribe",
