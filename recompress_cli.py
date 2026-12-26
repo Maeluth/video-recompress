@@ -215,6 +215,7 @@ def cmd_neural(args):
         hold_compact=not args.no_hold_compact,
         hold_min=args.hold_min,
         line_clean=not args.no_line_clean,
+        antiflicker=args.antiflicker,
         prompt=args.prompt,
         on_log=lambda m: None,
         progress_callback=prog2,
@@ -252,7 +253,7 @@ def cmd_ops(args):
                   ease_strength=args.ease_strength,
                   hold_compact=not args.no_hold, hold_min=args.hold_min,
                   pre_denoise=not args.no_pre, budget=args.budget,
-                  prompt=args.prompt or "")
+                  prompt=args.prompt or "", antiflicker=args.antiflicker)
     elif name == "upscale":
         kw = dict(scale=args.scale, model=args.model, detail_keep=args.keep)
     out, rep = entry["fn"](args.input, dst, on_log=lambda m: print("  " + m), **kw)
@@ -440,6 +441,8 @@ def main():
                     help="до скольки кадров укорачивать паузу (1=макс. щедрость к движению)")
     nr.add_argument("--no-line-clean", action="store_true",
                     help="выключить чистку линий (edge-aware, без роста пикселей)")
+    nr.add_argument("--antiflicker", action="store_true",
+                    help="RIFE TTA (-z): анти-дрожание для AI-источников, ~x2 времени")
     nr.add_argument("--prompt", default="", help="Промпт для облачных сегментов")
     nr.add_argument("-o", "--output")
 
@@ -462,6 +465,8 @@ def main():
     op.add_argument("--scale", type=int, default=2, help="для upscale")
     op.add_argument("--model", default="realesr-animevideov3", help="для upscale")
     op.add_argument("--keep", type=int, default=45, help="% оригинала для upscale")
+    op.add_argument("--antiflicker", action="store_true",
+                    help="TTA анти-дрожание для interpolate")
 
     # prescribe / apply — советник и исполнитель рецептов (этап B)
     pr = sub.add_parser("prescribe",

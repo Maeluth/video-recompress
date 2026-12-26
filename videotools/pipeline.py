@@ -120,6 +120,7 @@ def run_pipeline(input_path, output_path, steps, progress_callback=None, cancel_
                         hold_min=p.get("hold_min", 3),
                         pre_denoise=p.get("pre_denoise", False),
                         budget="eco",
+                        antiflicker=p.get("antiflicker", False),
                         progress=stage_prog, cancel_check=cancel_check)
                     if got is None:
                         return None, True

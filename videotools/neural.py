@@ -365,7 +365,7 @@ def _compact_holds(analysis, actions, base_fn, max_hold=3, donor_cap=18):
 
 
 
-def _rife_between(frame_a, frame_b, n_mids, workdir, tag, ts=None):
+def _rife_between(frame_a, frame_b, n_mids, workdir, tag, ts=None, tta=False):
     """
     n_mids промежуточных кадров, каждый предсказан напрямую из РЕАЛЬНОЙ
     пары. ts — явные таймстепы («живое движение»), иначе равномерные.
@@ -383,7 +383,7 @@ def _rife_between(frame_a, frame_b, n_mids, workdir, tag, ts=None):
             if prev_t is not None and abs(t - prev_t) < 0.015:
                 shutil.copy2(prev_path, mid)   # почти одинаковый шаг — бережём GPU
             else:
-                ai_tools.rife_pair(frame_a, frame_b, mid, t=t)
+                ai_tools.rife_pair(frame_a, frame_b, mid, t=t, tta=tta)
             out.append(mid)
             prev_t, prev_path = t, mid
         return out
@@ -484,7 +484,8 @@ def build_plan(info, analysis, target_fps, factor, src_fps, *,
 
 
 def execute_interpolation(frames, plan, workdir, engines, *, prompt="",
-                          log=lambda m: None, prog=None, cancel_check=None):
+                          tta=False, log=lambda m: None, prog=None,
+                          cancel_check=None):
     """Заполняет промежутки по плану. -> (out_dir, n, stats) | None (отмена)."""
     prog = prog or (lambda p, m="": None)
     out_dir = os.path.join(workdir, "out")
@@ -550,7 +551,7 @@ def execute_interpolation(frames, plan, workdir, engines, *, prompt="",
 
         mids = _rife_between(frames[i], frames[i + 1],
                              pair_frames(i) - 1, workdir, str(i),
-                             ts=ease_ts.get(i))
+                             ts=ease_ts.get(i), tta=tta)
         if mids is None:
             for _ in range(pair_frames(i) - 1):
                 emit(frames[i])
@@ -631,6 +632,7 @@ def neural_restore(input_path, output_path=None,
                    hold_min=3,                # до скольки кадров укорачивать холд
                    line_clean=True,           # чистка линий без роста пикселей
                    allow_cloud=True,          # false -> облако не зовём даже с ключом
+                   antiflicker=False,         # RIFE TTA (-z): анти-дрожание, ~x2 цены
                                               # (активна, когда ESRGAN не работал)
                    on_log=None,
                    progress_callback=None,
@@ -706,8 +708,8 @@ def neural_restore(input_path, output_path=None,
 
         # 5. интерполяция — стадия
         res = execute_interpolation(frames, plan, workdir, engines,
-                                    prompt=prompt, log=log, prog=prog,
-                                    cancel_check=cancel_check)
+                                    prompt=prompt, tta=antiflicker, log=log,
+                                    prog=prog, cancel_check=cancel_check)
         if res is None:
             return None, True
         out_dir, idx, stats = res

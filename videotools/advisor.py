@@ -66,6 +66,49 @@ def flatness(path):
     return float(np.clip(np.mean(vals), 0.0, 1.0))
 
 
+def generatorness(path):
+    """0..1 или None: «это генерация, а не съёмка» — по нарушению временной
+    линейности движения. Реальный объект движется плавно: средний кадр
+    предсказуем из соседей. AI перерисовывает каждый кадр заново —
+    предсказание не работает (кипение/дрожание линий).
+
+    Берём только пары с существенным двухшаговым движением (m>0.6):
+    на мелком движении отношение тонет в шуме сжатия. Негладкий
+    высококадровый материал честно даёт None — метрика воздерживается."""
+    import glob
+    from PIL import Image
+    ff = find_ffmpeg()
+    info = get_info(path)
+    dur = float(info.get("duration") or 0) or 1.0
+    wd = tempfile.mkdtemp(prefix="gen_")
+    ratios = []
+    try:
+        for k in range(4):
+            t0 = dur * (0.08 + 0.26 * k)
+            pat = os.path.join(wd, "w%d_%%03d.png" % k)
+            subprocess.run([ff, "-hide_banner", "-loglevel", "error", "-y",
+                            "-ss", "%.3f" % t0, "-i", path,
+                            "-fps_mode", "passthrough", "-frames:v", "10",
+                            "-vf", "scale=192:192,format=gray", pat],
+                           capture_output=True)
+            stack = []
+            for nm in sorted(glob.glob(os.path.join(wd, "w%d_*.png" % k))):
+                stack.append(np.asarray(Image.open(nm), np.float32))
+                if len(stack) == 3:
+                    a, b, c = stack
+                    m = float(np.abs(a - c).mean()) / 2.0
+                    if m > 0.6:
+                        e = float(np.abs(b - (a + c) * 0.5).mean())
+                        ratios.append(e / m)
+                    stack.pop(0)
+    finally:
+        shutil.rmtree(wd, ignore_errors=True)
+    if len(ratios) < 3:
+        return None
+    nonlin = float(np.median(ratios))
+    return round(float(np.clip((nonlin - 0.40) / 0.50, 0.0, 1.0)), 2)
+
+
 def sharpness(path):
     """0..1: Лапласиан на нормированной яркости.
     <0.35 — мыло (апскейл есть что вытягивать); >0.8 — и так резко."""
@@ -142,6 +185,7 @@ def prescribe(path, analysis=None, screen_fps=60):
 
     flat = flatness(path)
     sharp = sharpness(path)
+    gen = generatorness(path)
     reasons = []
     st = {
         "target_fps": (min(screen_fps, 48) if 0 < s["src_fps"] < 15
@@ -149,8 +193,8 @@ def prescribe(path, analysis=None, screen_fps=60):
         "pre_denoise": True, "easing": True, "ease_span": 3, "ease_strength": 0.75,
         "hold_compact": True, "hold_min": 3,
         "enhance": False, "esrgan_scale": 2, "esrgan_model": "realesrgan-x4plus",
-        "detail_keep": 45, "line_clean": True,
-        "budget": "balanced", "polish": True,
+        "detail_keep": 45, "line_clean": True, "antiflicker": False,
+        "budget": "balanced", "polish": True, "deviation": "restore",
     }
     if 0 < s["src_fps"] < 15:
         reasons.append(f"В видео всего ~{s['src_fps']:.0f} настоящих кадров в секунду — "
@@ -170,6 +214,31 @@ def prescribe(path, analysis=None, screen_fps=60):
     elif s["static_share"] > 0.25:
         reasons.append("Есть длинные неподвижные куски — не буду растягивать на них "
                        "обработку, время достанется движению")
+
+    # --- генеративность: кому принадлежат артефакты ---------------------------
+    if gen is not None and gen >= 0.60:
+        st["deviation"] = "remaster"
+        st["antiflicker"] = True
+        st["detail_keep"] = max(25, st["detail_keep"] - 12)
+        reasons.append(
+            "На том, что должно стоять, картинка 'кипит' (индекс генеративности "
+            f"{gen:.2f}) — это следы AI-генерации, а не замысел. Оригиналу верим "
+            "меньше: включаем ре-мастер (анти-дрожание при вставке кадров, модель "
+            "решает сильнее оригинала). Цель — результат ЛУЧШЕ оригинала")
+    elif gen is not None and gen < 0.35:
+        st["detail_keep"] = min(70, st["detail_keep"] + 10)
+        reasons.append(
+            "Движение временнó непрерывно и предсказуемо (генеративность "
+            f"{gen:.2f}) — похоже на реальную съёмку или чистый рендер: "
+            "ре-мастер не включаем, оригинал — источник правды")
+    elif gen is not None:
+        reasons.append(
+            f"Генеративность {gen:.2f} — пограничный случай: режим бережный, "
+            "анти-дрожание можно включить вручную")
+    else:
+        reasons.append(
+            "Движение непрерывно (метрика воздержалась) — признаков "
+            "перерисовки кадров нет, работаем в бережном режиме")
 
     # --- движение -------------------------------------------------------------
     if s["global_share"] > 0.35 or s["mag_max"] > 5:
@@ -243,6 +312,7 @@ def prescribe(path, analysis=None, screen_fps=60):
             "ease_span": st["ease_span"], "ease_strength": st["ease_strength"],
             "hold_compact": st["hold_compact"], "hold_min": st["hold_min"],
             "pre_denoise": st["pre_denoise"], "budget": st["budget"],
+            "antiflicker": st["antiflicker"],
         }})
     if st["enhance"]:
         steps.append({"op": "upscale", "why": "поднять разрешение и детальность",

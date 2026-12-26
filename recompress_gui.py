@@ -2685,6 +2685,9 @@ if {esc}ERRORLEVEL{esc}{esc} NEQ 0 (
                         variable=self.nr_lclean).pack(side="left", padx=(14, 0))
         ttk.Label(f2b, text="(последнее — для рисованной/плоской графики)",
                   font=("Segoe UI", 8), foreground="#888").pack(side="left", padx=6)
+        self.nr_tta = tk.BooleanVar(value=False)
+        ttk.Checkbutton(f2b, text="Анти-дрожание (TTA, ~x2 времени)",
+                        variable=self.nr_tta).pack(side="left", padx=(14, 0))
 
         # Бюджет автоматики (умная маршрутизация цена/качество)
         f3 = ttk.Frame(tab)
@@ -2973,6 +2976,10 @@ if {esc}ERRORLEVEL{esc}{esc} NEQ 0 (
                     except Exception:
                         pass
                     self.nr_hold.set(bool(st["hold_compact"]))
+                    try:
+                        self.nr_tta.set(bool(st.get("antiflicker", False)))
+                    except Exception:
+                        pass
                     self.nr_holdmin.set(int(st["hold_min"]))
                     self.nr_lclean.set(bool(st["line_clean"]))
                     self.nr_escale.set(str(st["esrgan_scale"]))
@@ -3056,6 +3063,7 @@ if {esc}ERRORLEVEL{esc}{esc} NEQ 0 (
                     hold_compact=self.nr_hold.get(),
                     hold_min=int(self.nr_holdmin.get() or 3),
                     line_clean=self.nr_lclean.get(),
+                    antiflicker=self.nr_tta.get(),
                     allow_cloud=(self.nr_mode.get() == "hybrid"),
                     prompt=self.nr_prompt.get().strip(),
                     on_log=self._nr_log_line,

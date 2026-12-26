@@ -105,7 +105,8 @@ def op_denoise(src, dst, strength=None, on_log=None, progress=None,
 def op_interpolate(src, dst, target_fps=48, easing=True, ease_span=3,
                    ease_strength=0.75, hold_compact=True, hold_min=3,
                    pre_denoise=True, budget="eco", cloud_ready=None,
-                   prompt="", on_log=None, progress=None, cancel_check=None):
+                   prompt="", antiflicker=False, on_log=None, progress=None,
+                   cancel_check=None):
     """Интерполяция движения: анализ -> план (холды/easing/маршруты) -> RIFE.
     Отдельная операция: апскейл/полинг не трогает."""
     log = _open_log(on_log)
@@ -137,7 +138,7 @@ def op_interpolate(src, dst, target_fps=48, easing=True, ease_span=3,
             if w:
                 log("[!] " + w)
         res = execute_interpolation(frames, plan, wd, engines, prompt=prompt,
-                                    log=log, prog=progress,
+                                    tta=antiflicker, log=log, prog=progress,
                                     cancel_check=cancel_check)
         if res is None:
             return None, "отменено"
