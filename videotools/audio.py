@@ -159,6 +159,41 @@ def measure_loudness(path, cancel_check=None):
     return json.loads(m.group(0))
 
 
+_DN_FILTERS = {
+    "light": "afftdn=nr=6:nf=-35",
+    "medium": "afftdn=nr=12:nf=-38",
+    "strong": "afftdn=nr=18:nf=-40,highpass=f=80",
+}
+
+
+def audio_denoise_standalone(src, dst, strength="medium", on_log=None,
+                            progress=None, cancel_check=None):
+    """Почистить шум/шипение в аудио (видео копируется без пережатия)."""
+    import subprocess
+    prog = progress or (lambda p, m="": None)
+    if not _has_audio(src):
+        raise RuntimeError("в файле нет аудиодорожки")
+    flt = _DN_FILTERS.get(strength, _DN_FILTERS["medium"])
+    ffmpeg = find_ffmpeg()
+    prog(10, "шумоподавление (%s)..." % strength)
+    r = subprocess.run([ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
+                        "-i", src, "-map", "0:v:0", "-map", "0:a:0",
+                        "-c:v", "copy", "-af", flt, "-ar", "48000",
+                        "-c:a", "aac", "-b:a", "192k", dst],
+                       capture_output=True, text=True,
+                       encoding="utf-8", errors="replace")
+    if r.returncode != 0:
+        r2 = subprocess.run([ffmpeg, "-hide_banner", "-loglevel", "error",
+                             "-y", "-i", src, "-vn", "-af", flt,
+                             "-ar", "48000", dst],
+                            capture_output=True, text=True,
+                            encoding="utf-8", errors="replace")
+        if r2.returncode != 0:
+            raise RuntimeError("denoise: " + (r.stderr or r2.stderr)[:300])
+    prog(100, "готово")
+    return dst, "audio_denoise (%s)" % strength
+
+
 def audio_normalize_auto(src, dst, target_i=-16.0, target_tp=-1.5,
                          on_log=None, progress=None, cancel_check=None):
     """Двухпроходная EBU-подобная нормализация: измеряем -> точим линейно.

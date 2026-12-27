@@ -270,6 +270,12 @@ def cmd_ops(args):
                   negative=args.negative)
     elif name == "audio_normalize":
         kw = dict(target_i=args.lufs)
+    elif name == "audio_denoise":
+        kw = dict(strength=args.dn)
+    elif name == "image_levels":
+        kw = dict(cutoff=args.cutoff)
+    elif name == "image_binarize":
+        kw = dict(thresh=args.thresh)
     out, rep = entry["fn"](args.input, dst, on_log=lambda m: print("  " + m), **kw)
     if out:
         print("->", out)
@@ -466,7 +472,9 @@ def main():
     op.add_argument("op", choices=["denoise", "interpolate", "upscale",
                                    "lineclean", "image_enhance",
                                    "image_clean", "generate_image",
-                                   "audio_normalize", "list"])
+                                   "image_levels", "image_binarize",
+                                   "image_crop_border", "audio_normalize",
+                                   "audio_denoise", "list"])
     op.add_argument("input", nargs="?")
     op.add_argument("-o", "--output")
     op.add_argument("--fps", type=int, default=None, help="цель для interpolate")
@@ -493,6 +501,11 @@ def main():
                     help="generate_image: сила при референсе (0..1)")
     op.add_argument("--negative", default="", help="generate_image")
     op.add_argument("--lufs", type=float, default=-16.0, help="audio_normalize")
+    op.add_argument("--dn", default="medium", choices=["light", "medium", "strong"],
+                    help="audio_denoise сила")
+    op.add_argument("--thresh", type=int, default=-1,
+                    help="image_binarize порог (авто=Оцу)")
+    op.add_argument("--cutoff", type=int, default=1, help="image_levels % отсечки")
     op.add_argument("--detail", type=int, default=45, help="% оригинала image_enhance")
 
     # prescribe / apply — советник и исполнитель рецептов (этап B)

@@ -227,6 +227,34 @@ def _gen_img_shim(src, dst, prompt="", ref=None, width=512, height=512,
                           cancel_check=cancel_check)
 
 
+def _img_levels_shim(src, dst, cutoff=1, on_log=None, progress=None,
+                     cancel_check=None):
+    from .imgops import image_levels
+    return image_levels(src, dst, cutoff=cutoff, on_log=on_log,
+                        progress=progress, cancel_check=cancel_check)
+
+
+def _img_bin_shim(src, dst, thresh=-1, on_log=None, progress=None,
+                  cancel_check=None):
+    from .imgops import image_binarize
+    return image_binarize(src, dst, thresh=thresh, on_log=on_log,
+                          progress=progress, cancel_check=cancel_check)
+
+
+def _img_crop_shim(src, dst, tol=12, pad=8, on_log=None, progress=None,
+                   cancel_check=None):
+    from .imgops import image_crop_border
+    return image_crop_border(src, dst, tol=tol, pad=pad, on_log=on_log,
+                             progress=progress, cancel_check=cancel_check)
+
+
+def _audio_dn_shim(src, dst, strength="medium", on_log=None, progress=None,
+                   cancel_check=None):
+    from .audio import audio_denoise_standalone
+    return audio_denoise_standalone(src, dst, strength=strength, on_log=on_log,
+                                    progress=progress, cancel_check=cancel_check)
+
+
 def _audio_norm_shim(src, dst, target_i=-16.0, on_log=None, progress=None,
                      cancel_check=None):
     from .audio import audio_normalize_auto
@@ -259,6 +287,18 @@ OPS = {
                            needs="sd", domain="image",
                            desc="промт -> картинка; +референс -> вариация "
                                 "(stable-diffusion.cpp, Vulkan, локально)"),
+    "image_levels": dict(title="Вытянуть свет", fn=_img_levels_shim,
+                         needs="none", domain="image",
+                         desc="авто-равнение гистограммы: тусклое фото -> живое"),
+    "image_binarize": dict(title="Скан в ч/б", fn=_img_bin_shim,
+                           needs="none", domain="image",
+                           desc="порог Оцу: документ/фото текста -> чистый ч/б"),
+    "image_crop_border": dict(title="Отрезать поля", fn=_img_crop_shim,
+                              needs="none", domain="image",
+                              desc="снять ровный фон по краям (сканы/скрины)"),
+    "audio_denoise": dict(title="Убрать шум в звуке", fn=_audio_dn_shim,
+                          needs="ffmpeg", domain="audio",
+                          desc="afftdn light/medium/strong, видео не трогает"),
     "audio_normalize": dict(title="Громкость в норму", fn=_audio_norm_shim,
                             needs="ffmpeg", domain="audio",
                             desc="двухпроходный loudnorm (видео или аудио), "

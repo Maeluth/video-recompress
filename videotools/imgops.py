@@ -145,3 +145,96 @@ def generate_image(prompt, dst, ref=None, negative="", width=512, height=512,
             mode, prompt[:60], width, height, steps, seed)
     finally:
         shutil.rmtree(wd, ignore_errors=True)
+
+
+def image_levels(src, dst, cutoff=1, on_log=None, progress=None,
+                 cancel_check=None):
+    """Авторавнение гистограммы (фото: тусклое -> живое). Без роста."""
+    from PIL import Image, ImageOps
+    prog = progress or (lambda p, m="": None)
+    prog(10, "гистограмма...")
+    im = Image.open(src)
+    rgb = im.convert("RGB")
+    out = ImageOps.autocontrast(rgb, cutoff=int(cutoff))
+    out.save(dst)
+    prog(100, "готово")
+    return dst, "image_levels (cutoff %d%%)" % int(cutoff)
+
+
+def image_binarize(src, dst, thresh=-1, on_log=None, progress=None,
+                   cancel_check=None):
+    """Скан текста в ч/б. Убирает неравномерную подсветку (вычитаем размытый
+    локальный фон), затем порог Оцу (или заданный 1-254)."""
+    import numpy as np
+    from PIL import Image, ImageFilter
+    prog = progress or (lambda p, m="": None)
+    prog(10, "анализ...")
+    pil_g = Image.open(src).convert("L")
+    w, h = pil_g.size
+    r = max(8, min(w, h) // 12)
+    bg = np.asarray(pil_g.filter(ImageFilter.GaussianBlur(r)),
+                    dtype=np.float32)
+    g_f = np.asarray(pil_g, dtype=np.float32)
+    flat = np.clip((g_f - bg) + 128.0, 0, 255)
+    g = flat.astype(np.int32)
+    if not 1 <= thresh <= 254:
+        hist = np.bincount(g.ravel(), minlength=256).astype(np.float64)
+        total = hist.sum()
+        ar = np.arange(256, dtype=np.float64)
+        best, t_best, w0, sum0 = -1.0, 127, 0.0, 0.0
+        m_all = float(hist.dot(ar))
+        for t in range(256):
+            w0 += hist[t]
+            if w0 == 0:
+                continue
+            w1 = total - w0
+            if w1 == 0:
+                break
+            sum0 += t * hist[t]
+            m0 = sum0 / w0
+            m1 = (m_all - sum0) / w1
+            var = w0 * w1 * (m0 - m1) ** 2
+            if var > best:
+                best, t_best = var, t
+        thresh = t_best
+    img = Image.fromarray(((g > thresh) * 255).astype("uint8"))
+    img.save(dst)
+    prog(100, "готово")
+    return dst, "image_binarize (порог %d)" % thresh
+
+
+def image_crop_border(src, dst, tol=12, pad=8, on_log=None, progress=None,
+                      cancel_check=None):
+    """Отрезать поля по фону. Фон = самая частая грубая группа цветов
+    (если он светлый — оставляем тёмное содержимое: текст; иначе — всё,
+    что отличается от фона)."""
+    import numpy as np
+    from PIL import Image
+    prog = progress or (lambda p, m="": None)
+    prog(10, "ищем границы...")
+    im = Image.open(src).convert("RGB")
+    a = np.asarray(im, dtype=np.int16)
+    h, w = a.shape[:2]
+    q = (a >> 4).astype(np.int32)
+    lin = (q[:, :, 0] << 8) | (q[:, :, 1] << 4) | q[:, :, 2]
+    vals, counts = np.unique(lin.ravel(), return_counts=True)
+    dom = vals[counts.argmax()]
+    bg = np.array([(dom >> 8) & 15, (dom >> 4) & 15, dom & 15],
+                  dtype=np.float64) * 16 + 8
+    bright = bg.mean() > 127
+    if bright:
+        lum = a.mean(axis=2)
+        mask = lum < (bg.mean() - 60)
+    else:
+        diff = np.abs(a - bg).max(axis=2)
+        mask = diff > tol
+    if not mask.any():
+        im.save(dst)
+        return dst, "image_crop_border (фон повсюду, не обрезано)"
+    ys, xs = np.where(mask)
+    y0, y1 = max(0, ys.min() - pad), min(h, ys.max() + pad + 1)
+    x0, x1 = max(0, xs.min() - pad), min(w, xs.max() + pad + 1)
+    im.crop((int(x0), int(y0), int(x1), int(y1))).save(dst)
+    prog(100, "готово")
+    return dst, "image_crop_border (%d,%d -> %d,%d, фон %s)" % (
+        x0, y0, x1, y1, "светлый" if bright else "тёмный")

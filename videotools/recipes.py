@@ -50,6 +50,21 @@ BUILTIN_RECIPES = {
     "скрин аккурат": dict(
         description="Скрин/графика: выровнять линии без роста пикселей",
         steps=[{"op": "image_clean"}]),
+    "скан в читалку": dict(
+        description="Фото документа: поля отрезаны, свет ровный, ч/б — "
+                    "читается с телефона",
+        steps=[
+            {"op": "image_crop_border"},
+            {"op": "image_levels", "cutoff": 2},
+            {"op": "image_binarize"},
+        ]),
+    "тусклое фото оживить": dict(
+        description="Серое фото: свет ровняем, шум не трогаем",
+        steps=[{"op": "image_levels", "cutoff": 1}]),
+    "запись без шипения": dict(
+        description="Голосовая дорожка: шум фона долой, затем громкость в норму",
+        steps=[{"op": "audio_denoise", "strength": "medium"},
+               {"op": "audio_normalize", "target_i": -16.0}]),
     "ген и довести": dict(
         description="Промт -> картинка -> апскейл -> чистка "
                     "(prompt заменить в первом шаге)",
@@ -213,10 +228,10 @@ def run_recipe(input_path, recipe_name, output_path=None,
                 if not res or not res[0]:
                     return None, True
                 current = out_path
-            elif op in ("denoise", "interpolate", "upscale", "line_clean",
-                        "lineclean", "image_enhance", "image_clean",
-                        "generate_image", "audio_normalize"):
-                # операции из реестра ops (этап B, DESIGN.md) — все домены
+            elif op in ("denoise", "interpolate", "upscale", "lineclean") or (
+                    op in __import__("videotools.ops", fromlist=["OPS"]).OPS):
+                # операции из реестра ops (этап B, DESIGN.md) — все домены;
+                # реестр читаем динамически, новые op добавляются в один файл
                 from . import ops as ops_mod
                 oid = "line_clean" if op == "lineclean" else op
                 entry = ops_mod.OPS.get(oid)
