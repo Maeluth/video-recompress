@@ -10,7 +10,10 @@ neural_restore (вкладка «Нейро») = готовый рецепт и�
 """
 import os
 import shutil
+import subprocess
 import tempfile
+
+from .ffmpeg import find_ffmpeg
 
 from .video import get_info
 from .motion import analyze_video
@@ -598,6 +601,30 @@ def run_recipe(src, dst, steps, on_log=None, progress=None, cancel_check=None):
                 return None, rep or "отменено"
             reports.append(rep)
             cur = got
+            # закон ящика: операции не должны тайком терять звук.
+            # видеопроизводные шаги (interpolate/line_clean/...) собирают
+            # видео из кадров — аудио оригинала возвращаем ремуксом.
+            if (oid in ("interpolate", "line_clean", "upscale", "denoise",
+                        "deband", "deflicker", "color_pop", "crop_black",
+                        "smooth_holds")
+                    and cur.lower().endswith((".mp4", ".mkv", ".mov", ".webm"))
+                    and cur != src):
+                try:
+                    from .audio import _has_audio
+                    if _has_audio(src) and not _has_audio(cur):
+                        fixed = cur + ".aud.mp4"
+                        subprocess.run(
+                            [find_ffmpeg(), "-hide_banner", "-loglevel",
+                             "error", "-y", "-i", cur, "-i", src,
+                             "-map", "0:v:0", "-map", "1:a:0",
+                             "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
+                             "-af", "aresample=async=1", fixed],
+                            capture_output=True)
+                        if os.path.exists(fixed) and os.path.getsize(fixed) > 1000:
+                            os.replace(fixed, cur)
+                            log("аудио оригинала возвращено (ремукс)")
+                except Exception:
+                    pass
         if os.path.abspath(cur) != os.path.abspath(dst):
             shutil.copy2(cur, dst)
             cur = dst

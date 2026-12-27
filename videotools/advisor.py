@@ -52,18 +52,25 @@ def _sample_frames(path, n=4, size=160):
 def flatness(path):
     """0..1: доля пикселей, закрытых ТОП-64 квантованными цветами.
     Плоская графика: 0.6-0.95. Фото/градации: 0.1-0.35. Устойчиво к шуму
-    сжатия (в отличие от подсчёта числа уникальных цветов)."""
+    сжатия (в отличие от подсчёта числа уникальных цветов).
+    2026-12: страховка против тёмных реальных сцен (хомяк!): в них палитра
+    сжимается кверху, но суммарное богатство корзинок выдаёт текстуру."""
     fr = _sample_frames(path, n=3)
     if not fr:
         return 0.5
     vals = []
+    rich = []
     for a in fr:
         q = (a >> 3).astype(np.int32)                    # 15-битный квант
         lin = (q[:, :, 0] << 10) | (q[:, :, 1] << 5) | q[:, :, 2]
         counts = np.bincount(lin.ravel())
         counts = np.sort(counts)[::-1]
         vals.append(float(counts[:64].sum()) / lin.size)
-    return float(np.clip(np.mean(vals), 0.0, 1.0))
+        rich.append(float((counts > 0).sum()))
+    flat = float(np.clip(np.mean(vals), 0.0, 1.0))
+    if np.mean(rich) > 2200:        # реальная сцена: слишком много цветовых
+        flat = min(flat, 0.55)      # корзин даже после квантования
+    return flat
 
 
 def generatorness(path):
@@ -72,16 +79,24 @@ def generatorness(path):
     предсказуем из соседей. AI перерисовывает каждый кадр заново —
     предсказание не работает (кипение/дрожание линий).
 
-    Берём только пары с существенным двухшаговым движением (m>0.6):
-    на мелком движении отношение тонет в шуме сжатия. Негладкий
-    высококадровый материал честно даёт None — метрика воздерживается."""
+    2026-12, кейс хомяка (реальное быстрое движение + WhatsApp-блоки):
+    * ошибка считается на СЛЕГКА РАЗМЫТЫх кадрах (GaussianBlur 1.5):
+      макроблоки и зерно исчезают, а кипение СОДЕРЖАНИЯ (перерисовка
+      форм) — остаётся;
+    * слабая полоса (0.25<m<1.2): real => med|e| ~0.35, AI => 0.55+;
+      это решающая улика: AI кипит даже почти в покое;
+    * быстрая полоса (m>=0.6): med(e/m) у контакта 1.04, хомяка 0.87 —
+      сама по себе не доказывает, и ПРИГЛУШАЕТСЯ, если слабая полоса
+      чистая (это был blur);
+    * нет ни одной достоверной пробы -> None (воздержание)."""
     import glob
-    from PIL import Image
+    from PIL import Image, ImageFilter
     ff = find_ffmpeg()
     info = get_info(path)
     dur = float(info.get("duration") or 0) or 1.0
     wd = tempfile.mkdtemp(prefix="gen_")
-    ratios = []
+    still_e = []
+    fast_r = []
     try:
         for k in range(4):
             t0 = dur * (0.08 + 0.26 * k)
@@ -93,20 +108,34 @@ def generatorness(path):
                            capture_output=True)
             stack = []
             for nm in sorted(glob.glob(os.path.join(wd, "w%d_*.png" % k))):
-                stack.append(np.asarray(Image.open(nm), np.float32))
+                im = Image.open(nm)
+                im = im.filter(ImageFilter.GaussianBlur(1.5))
+                stack.append(np.asarray(im, np.float32))
                 if len(stack) == 3:
                     a, b, c = stack
                     m = float(np.abs(a - c).mean()) / 2.0
-                    if m > 0.6:
+                    if m > 0.25:
                         e = float(np.abs(b - (a + c) * 0.5).mean())
-                        ratios.append(e / m)
+                        if m < 1.2:
+                            still_e.append(e)
+                        if m >= 0.6:
+                            fast_r.append(e / m)
                     stack.pop(0)
     finally:
         shutil.rmtree(wd, ignore_errors=True)
-    if len(ratios) < 3:
+    scores = []
+    calm = len(still_e) >= 3 and float(np.median(still_e)) < 0.45
+    if len(still_e) >= 3:
+        se = float(np.median(still_e))
+        scores.append(np.clip((se - 0.45) / 0.40, 0.0, 1.0))
+    if len(fast_r) >= 3:
+        s = np.clip((float(np.median(fast_r)) - 0.55) / 0.45, 0.0, 1.0)
+        if calm:
+            s = round(s * 0.45, 2)
+        scores.append(float(s))
+    if not scores:
         return None
-    nonlin = float(np.median(ratios))
-    return round(float(np.clip((nonlin - 0.40) / 0.50, 0.0, 1.0)), 2)
+    return round(float(np.clip(max(scores), 0.0, 1.0)), 2)
 
 
 def crop_margins(path):
@@ -380,6 +409,19 @@ def prescribe(path, analysis=None, screen_fps=60):
     if dull:
         steps.append({"op": "color_pop", "why": "вернуть свет и цвет",
                       "params": {"sat": 1.12}})
+    # --- звук: тихо -> нормализуем (реальные съёмки на телефон) ---------
+    try:
+        from .audio import measure_loudness
+        i_lufs = float(measure_loudness(path).get("input_i", 0.0))
+        if i_lufs < -24.0:
+            steps.append({"op": "audio_normalize",
+                          "why": "запись тихая (%.0f LUFS) — поднять до "
+                                 "стандарта без клиппинга" % i_lufs,
+                          "params": {"target_i": -16.0}})
+            reasons.append("Звук тихий (%.0f LUFS против -16 в норме) — "
+                           "выровняю громкость двухпроходно" % i_lufs)
+    except Exception:
+        pass
     recipe = {"name": "auto", "source": os.path.basename(path),
               "steps": steps}
     try:
