@@ -128,7 +128,10 @@ def crop_margins(path):
     if not crops:
         return 0, 0
     w, h, _x, _y = max(Counter(crops).items(), key=lambda kv: kv[1])[0]
-    return max(0, W - int(w)), max(0, H - int(h))
+    w, h = int(w), int(h)
+    if w < 0.7 * W or h < 0.7 * H:
+        return 0, 0  # тёмное содержимое ≠ поля (страховка как в op_crop_black)
+    return max(0, W - w), max(0, H - h)
 
 
 def luma_stats(path):

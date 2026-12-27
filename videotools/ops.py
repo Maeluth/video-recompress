@@ -266,6 +266,12 @@ def op_crop_black(src, dst, margin=16, on_log=None, progress=None,
         shutil.copy2(src, dst)
         log("поля %dx%d не заметны - без изменений" % (W - w, H - h))
         return dst, "crop_black: полей нет"
+    if w < 0.7 * W or h < 0.7 * H:
+        # тёмное содержимое обмануло cropdetect - страшно, не режем
+        shutil.copy2(src, dst)
+        log("cropdetect предложил %dx%d из %dx%d - слишком агрессивно, "
+            "оставляем" % (w, h, W, H))
+        return dst, "crop_black: отказ от обрезки (тёмный кадр)"
     prog(40, "обрезаю %dx%d+%d+%d" % (w, h, x, y))
     return _vf_pass(src, dst, "crop=%d:%d:%d:%d" % (w, h, x, y),
                     "crop_black (%d,%d -> %dx%d)" % (W, H, w, h),
