@@ -2977,6 +2977,8 @@ if {esc}ERRORLEVEL{esc}{esc} NEQ 0 (
             .pack(side="left")
         ttk.Button(f_ops2, text="Документ целиком", command=self._img_doc)\
             .pack(side="left", padx=6)
+        ttk.Button(f_ops2, text="Батч по папке...", command=self._img_batch)\
+            .pack(side="left")
         ttk.Label(f_ops2, text="(для фото документов/скринов)",
                   font=("Segoe UI", 8), foreground="#888").pack(side="left")
 
@@ -3247,6 +3249,65 @@ if {esc}ERRORLEVEL{esc}{esc} NEQ 0 (
             except Exception as e:
                 self.root.after(0, lambda: self._error("документ: %s" % str(e)[:300]))
         self._run_in_thread(target)
+
+    def _img_batch(self):
+        """Прогнать выбранную операцию над всей папкой картинок."""
+        folder = filedialog.askdirectory(title="Папка с картинками")
+        if not folder:
+            return
+        ops = [("image_clean", "чистка линий"),
+               ("image_enhance", "нейро-улучшение x2"),
+               ("image_levels", "вытянуть свет"),
+               ("image_binarize", "скан в ч/б"),
+               ("image_crop_border", "отрезать поля")]
+        dlg = tk.Toplevel(self.root)
+        dlg.title("Батч: выбери операцию")
+        dlg.geometry("340x260")
+        dlg.transient(self.root); dlg.grab_set()
+        lb = tk.Listbox(dlg, font=("Segoe UI", 10))
+        for _oid, nm in ops:
+            lb.insert("end", nm)
+        lb.pack(fill="both", expand=True, padx=12, pady=10)
+        lb.selection_set(0)
+
+        def go():
+            sel = lb.curselection()
+            if not sel:
+                return
+            oid = ops[sel[0]][0]
+            dlg.destroy()
+
+            def target():
+                import glob as _g
+                files = [f for f in sorted(_g.glob(os.path.join(folder, "*")))
+                         if f.lower().endswith((".png", ".jpg", ".jpeg",
+                                                ".bmp", ".webp"))]
+                od = os.path.join(folder, "vt_" + oid)
+                os.makedirs(od, exist_ok=True)
+                from videotools.ops import OPS
+                n_ok = 0
+                for i, f in enumerate(files, 1):
+                    if self._check_cancel():
+                        break
+                    out = os.path.join(
+                        od, os.path.splitext(os.path.basename(f))[0]
+                        + "_" + oid + ".png")
+                    self._img_log("[%d/%d] %s" % (i, len(files),
+                                                  os.path.basename(f)))
+                    try:
+                        OPS[oid]["fn"](f, out, on_log=self._img_log,
+                                       progress=lambda p, m="": self._progress(
+                                           100.0 * (i - 1 + p / 100.0)
+                                           / max(1, len(files))),
+                                       cancel_check=self._check_cancel)
+                        n_ok += 1
+                    except Exception as e:
+                        self._img_log("   пропуск: " + str(e)[:120])
+                self._img_log("батч готов %d/%d -> %s" % (n_ok, len(files), od))
+                self.root.after(0, lambda: self._done_img(od))
+            self._run_in_thread(target)
+
+        ttk.Button(dlg, text="Запустить", command=go).pack(pady=(0, 10))
 
     def _img_generate(self):
         prompt = self.img_prompt.get().strip()
