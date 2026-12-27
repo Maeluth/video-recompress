@@ -16,6 +16,7 @@ from .video import get_info
 from .motion import analyze_video
 from . import neural
 from . import ai_tools
+from .ai_tools import rife_pair
 from .neural import (extract_frames, assemble_frames, _frame_paths,
                      _light_temporal, build_plan, execute_interpolation,
                      apply_upscale, apply_polish)
@@ -36,6 +37,7 @@ COST = {
     "deflicker":   (15,   120),
     "color_pop":   (12,   100),
     "crop_black":  (10,    90),
+    "smooth_holds": (30,   900),
     "image_enhance":    (2300, 90000),
     "image_clean":      (300,  3000),
     "image_levels":     (5,    40),
@@ -187,6 +189,84 @@ def op_upscale(src, dst, scale=2, model="realesr-animevideov3",
             raise RuntimeError("апскейл не дал результата")
         assemble_frames(out_dir, dst, fps)
         return dst, f"upscale: {n} кадров x{scale} ({model}), keep {detail_keep}%"
+    finally:
+        shutil.rmtree(wd, ignore_errors=True)
+
+
+def op_smooth_holds(src, dst, thresh=1.7, max_jump=55, max_span=70,
+                     on_log=None, progress=None, cancel_check=None):
+    """Микропаузы -> медленный дрейф. Находит стояния дублей в ГОТОВОМ
+    видео и перевязывает их RIFE-морфом между состояниями до/после
+    (ease-кривая), хвост затухает, но не замирает. Склейки не трогает."""
+    import shutil
+    import tempfile
+    import numpy as np
+    from PIL import Image
+    from .video import get_info
+    from .ffmpeg import find_ffmpeg
+    from .neural import extract_frames, assemble_frames
+    log = _open_log(on_log)
+    prog = progress or (lambda p, m="": None)
+    info = get_info(src)
+    out_fps = float(info.get("fps") or 60) or 60
+    wd = tempfile.mkdtemp(prefix="sholds_")
+    try:
+        prog(5, "расчёт движения...")
+        fdir = os.path.join(wd, "f")
+        extract_frames(src, fdir)
+        files = _frame_paths(fdir)
+        n = len(files)
+        if n < 4:
+            shutil.copy2(src, dst)
+            return dst, "smooth_holds: кадров слишком мало"
+        arr = np.stack([np.asarray(Image.open(f).convert("L"), np.int16)
+                        .astype(np.float32) for f in files])
+        d = np.abs(arr[1:] - arr[:-1]).mean(axis=(1, 2))
+        modified = 0
+        i = 0
+        while i < len(d):
+            if cancel_check and cancel_check():
+                return None, "отменено"
+            if d[i] < thresh:
+                j = i
+                while j < len(d) and d[j] < thresh:
+                    j += 1
+                run_len = j - i
+                if run_len >= 2:
+                    prev_idx, next_idx = i, j + 1
+                    tail = next_idx >= n
+                    if not tail:
+                        span = next_idx - prev_idx
+                        jump = float(np.abs(arr[prev_idx]
+                                            - arr[next_idx]).mean())
+                        inner = float(d[i:j].max())
+                        if (inner < thresh and span <= max_span
+                                and jump <= max_jump):
+                            for k in range(i + 1, next_idx):
+                                x = ((k - prev_idx) / float(span))
+                                x = x * x * (3 - 2 * x)
+                                if 0.02 <= x <= 0.98:
+                                    rife_pair(files[prev_idx], files[next_idx],
+                                              files[k], t=x)
+                                    modified += 1
+                    else:
+                        last = n - 1
+                        if last > prev_idx:
+                            for k in range(i + 1, last + 1):
+                                x = (k - prev_idx) / float(last - prev_idx)
+                                xe = 1 - (1 - x) ** 3
+                                if xe < 0.99:
+                                    rife_pair(files[prev_idx], files[last],
+                                              files[k], t=max(0.02, xe))
+                                    modified += 1
+                i = j + 1
+            else:
+                i += 1
+        log("smooth_holds: дрейфом заменено %d кадров" % modified)
+        prog(90, "сборка...")
+        assemble_frames(fdir, dst, out_fps)
+        return dst, "smooth_holds: %d кадров -> дрейф (%.0f fps)" % (
+            modified, out_fps)
     finally:
         shutil.rmtree(wd, ignore_errors=True)
 
@@ -430,6 +510,10 @@ OPS = {
     "color_pop": dict(title="Цвет оживить", fn=op_color_pop, needs="ffmpeg",
                       domain="video",
                       desc="normalize+eq: тусклое видео -> ровный свет и цвет"),
+    "smooth_holds": dict(title="Паузы в дрейф", fn=op_smooth_holds,
+                         needs="rife", domain="video",
+                         desc="мёртвые стояния дублей превращает в медленный "
+                              "живой дрейф; хвост затухает, не замирая"),
     "crop_black": dict(title="Отрезать поля", fn=op_crop_black,
                        needs="ffmpeg", domain="video",
                        desc="авто-обрезка чёрных полос (cropdetect)"),

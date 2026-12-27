@@ -524,7 +524,8 @@ def main():
                                    "audio_denoise", "audio_declip",
                                    "audio_eq",
                                    "deband", "deflicker",
-                                   "color_pop", "crop_black", "list"])
+                                   "color_pop", "crop_black",
+                                   "smooth_holds", "list"])
     op.add_argument("input", nargs="?")
     op.add_argument("-o", "--output")
     op.add_argument("--fps", type=int, default=None, help="цель для interpolate")
