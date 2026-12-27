@@ -157,7 +157,9 @@ def run_recipe(input_path, recipe_name, output_path=None,
                 return None, True
 
             op = step.get("op")
-            kw = {k: v for k, v in step.items() if k != "op"}
+            kw = {k: v for k, v in step.items()
+                  if k not in ("op", "why", "params")}
+            kw.update(step.get("params") or {})
             c = False  # ops-ветки сами управляют отменой
 
             stage_pct = int((i / total) * 100) if total > 0 else 0

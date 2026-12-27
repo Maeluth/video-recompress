@@ -308,12 +308,14 @@ def run_recipe(src, dst, steps, on_log=None, progress=None, cancel_check=None):
                 prog(_a + max(0.0, min(100.0, p)) / 100.0 * (_b - _a),
                      f"{_t}: {m}")
 
-            kw = dict(st.get("params") or {})
+            kw = {k: v for k, v in st.items() if k not in ("op", "why", "params")}
+            kw.update(st.get("params") or {})
             if si == last:
                 same = os.path.abspath(dst) == os.path.abspath(src)
                 out = os.path.join(wd, "final.mp4") if same else dst
             else:
-                out = os.path.join(wd, f"step{si}.mp4")
+                sfx = ".png" if DOMAINS.get(oid) == "image" else ".mp4"
+                out = os.path.join(wd, f"step{si}{sfx}")
             got, rep = entry["fn"](cur, out, on_log=log, progress=_sub,
                                    cancel_check=cancel_check, **kw)
             if got is None:

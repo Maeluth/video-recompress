@@ -367,6 +367,7 @@ class App:
         fx_menu.add_command(label="Конструктор        Ctrl+4", command=lambda: self._switch_tab(15))
         fx_menu.add_command(label="Апскейл             Ctrl+9", command=lambda: self._switch_tab(16))
         fx_menu.add_command(label="Нейро-восстановление", command=lambda: self._switch_tab(17))
+        fx_menu.add_command(label="Картинки и генерация", command=lambda: self._switch_tab(18))
         menubar.add_cascade(label="Эффекты", menu=fx_menu)
 
         export_menu = tk.Menu(menubar, tearoff=0)
@@ -427,6 +428,7 @@ class App:
         self._tab_enhance()
         self._tab_upscale()
         self._tab_neural()
+        self._tab_images()
 
         # Полоса вкладок — когда все вкладки созданы
         self._build_tabstrip()
@@ -522,6 +524,7 @@ class App:
         self._tab_compress_mode()
         self._tab_filters_mode()
         self._tab_convert_mode()
+        self._tab_images_mode()
 
     def _update_mode_buttons(self):
         if self.dev_mode:
@@ -2809,6 +2812,311 @@ if {esc}ERRORLEVEL{esc}{esc} NEQ 0 (
         "realesrgan-x4plus-anime":
             "резкий аниме-вариант: контурнее, но жёстче к цветам",
     }
+
+    # ==================================================================
+    # КАРТИНКИ: советник, чистка, нейро-апскейл, генерация (домен image)
+    # ==================================================================
+
+    def _tab_images(self):
+        tab = ttk.Frame(self.notebook)
+        self.notebook.add(tab, text="Картинки")
+        tab.columnconfigure(0, weight=1)
+
+        self.img_file = self._drop_entry(tab, 0, label="Картинка:")
+
+        eng = ttk.LabelFrame(tab, text="Движки", padding=6)
+        eng.grid(row=1, column=0, columnspan=3, sticky="ew", padx=12, pady=4)
+        self.img_eng_lbl = ttk.Label(eng, text="", font=("Segoe UI", 9))
+        self.img_eng_lbl.pack(side="left")
+        self.img_sd_btn = ttk.Button(eng, text="Установить генератор (~33 МБ + модель)",
+                                     command=self._img_install_sd)
+        self.img_sd_btn.pack(side="left", padx=8)
+        self._img_refresh_engines()
+
+        # --- советник ---
+        f_adv = ttk.LabelFrame(tab, text="Автопилот для картинки", padding=6)
+        f_adv.grid(row=2, column=0, columnspan=3, sticky="ew", padx=12, pady=4)
+        ttk.Button(f_adv, text="Советовать", command=self._img_analyze)\
+            .pack(side="left")
+        self.img_go_btn = ttk.Button(f_adv, text="Выполнить совет",
+                                     command=self._img_run_advice, state="disabled")
+        self.img_go_btn.pack(side="left", padx=8)
+        ttk.Label(f_adv, text="смотрит на резкость/плоскость/шум и пишет, что сделать",
+                  font=("Segoe UI", 8), foreground="#888").pack(side="left")
+        self.img_adv = tk.Text(f_adv, height=5, wrap="word", font=("Segoe UI", 9),
+                               state="disabled")
+        self.img_adv.pack(fill="x", pady=(6, 0))
+        self._img_advice = []
+
+        # --- прямые операции ---
+        f_ops = ttk.LabelFrame(tab, text="Операции", padding=6)
+        f_ops.grid(row=3, column=0, columnspan=3, sticky="ew", padx=12, pady=4)
+        ttk.Button(f_ops, text="Чистка линий (без роста)", command=self._img_clean)\
+            .pack(side="left")
+        ttk.Button(f_ops, text="Нейро-улучшение", command=self._img_enhance)\
+            .pack(side="left", padx=8)
+        ttk.Label(f_ops, text="x").pack(side="left")
+        self.img_scale = tk.StringVar(value="2")
+        ttk.Combobox(f_ops, textvariable=self.img_scale, values=["1", "2", "4"],
+                     state="readonly", width=3).pack(side="left", padx=2)
+        ttk.Label(f_ops, text="оригинал:").pack(side="left", padx=(10, 2))
+        self.img_keep = tk.IntVar(value=45)
+        ttk.Scale(f_ops, from_=0, to=100, variable=self.img_keep, orient="horizontal",
+                  length=90, command=lambda v: self.img_keep_lbl.configure(
+                      text="%d%%" % int(float(v)))).pack(side="left")
+        self.img_keep_lbl = ttk.Label(f_ops, text="45%", width=4)
+        self.img_keep_lbl.pack(side="left")
+
+        # --- генерация ---
+        f_gen = ttk.LabelFrame(tab, text="Картинка из текста", padding=6)
+        f_gen.grid(row=4, column=0, columnspan=3, sticky="ew", padx=12, pady=4)
+        row1 = ttk.Frame(f_gen)
+        row1.pack(fill="x")
+        ttk.Label(row1, text="Промт:").pack(side="left")
+        self.img_prompt = tk.StringVar()
+        ttk.Entry(row1, textvariable=self.img_prompt).pack(
+            side="left", fill="x", expand=True, padx=6)
+        row2 = ttk.Frame(f_gen)
+        row2.pack(fill="x", pady=(4, 0))
+        ttk.Label(row2, text="Референс (необяз.):").pack(side="left")
+        self.img_ref = tk.StringVar()
+        ttk.Entry(row2, textvariable=self.img_ref).pack(
+            side="left", fill="x", expand=True, padx=6)
+        ttk.Button(row2, text="Обзор",
+                   command=lambda: self._pick_image(self.img_ref)).pack(side="left")
+        self.img_ref_lbl = ttk.Label(row2, text="", font=("Segoe UI", 8),
+                                     foreground="#888")
+        self.img_ref_lbl.pack(side="left", padx=6)
+        row2.bind("<KeyRelease>", lambda e: None)
+
+        self.img_dev = ttk.Frame(f_gen)
+        self.img_dev.pack(fill="x", pady=(4, 0))
+        ttk.Label(self.img_dev, text="размер:").pack(side="left")
+        self.img_size = tk.StringVar(value="512x512")
+        ttk.Combobox(self.img_dev, textvariable=self.img_size,
+                     values=["384x384", "512x512", "512x768", "768x512", "768x768"],
+                     width=8).pack(side="left", padx=4)
+        ttk.Label(self.img_dev, text="шагов:").pack(side="left", padx=(8, 2))
+        self.img_steps = tk.IntVar(value=18)
+        tk.Spinbox(self.img_dev, from_=4, to=60, textvariable=self.img_steps,
+                   width=3).pack(side="left")
+        ttk.Label(self.img_dev, text="seed:").pack(side="left", padx=(8, 2))
+        self.img_seed = tk.IntVar(value=-1)
+        tk.Spinbox(self.img_dev, from_=-1, to=999999999, textvariable=self.img_seed,
+                   width=8).pack(side="left")
+        ttk.Label(self.img_dev, text="сила референса:").pack(side="left", padx=(8, 2))
+        self.img_strength = tk.IntVar(value=65)
+        ttk.Scale(self.img_dev, from_=10, to=95, variable=self.img_strength,
+                  orient="horizontal", length=80,
+                  command=lambda v: self.img_str_lbl.configure(
+                      text="%.2f" % (int(float(v)) / 100.0))).pack(side="left")
+        self.img_str_lbl = ttk.Label(self.img_dev, text="0.65", width=5)
+        self.img_str_lbl.pack(side="left")
+        ttk.Button(f_gen, text="Сгенерировать", command=self._img_generate)\
+            .pack(anchor="w", pady=(6, 0))
+        ttk.Label(f_gen, text="на ноутбуке ~30-60 сек; с референсом рисует вариацию исходной картинки",
+                  font=("Segoe UI", 8), foreground="#888").pack(anchor="w")
+
+        logf = ttk.LabelFrame(tab, text="Журнал", padding=4)
+        logf.grid(row=5, column=0, columnspan=3, sticky="nsew", padx=12, pady=4)
+        tab.rowconfigure(5, weight=1)
+        self.img_logw = tk.Text(logf, height=6, wrap="word", font=("Consolas", 9),
+                                state="disabled")
+        self.img_logw.pack(fill="both", expand=True)
+
+        self._tab_images_mode()
+
+    def _tab_images_mode(self):
+        if self.dev_mode:
+            self.img_dev.pack(fill="x", pady=(4, 0))
+        else:
+            self.img_dev.pack_forget()
+
+    def _img_log(self, msg):
+        def _add():
+            self.img_logw.configure(state="normal")
+            self.img_logw.insert("end", msg + "\n")
+            self.img_logw.see("end")
+            self.img_logw.configure(state="disabled")
+        self.root.after(0, _add)
+
+    def _img_refresh_engines(self):
+        try:
+            from videotools import ai_tools
+            parts = []
+            parts.append("Real-ESRGAN: " + ("есть" if ai_tools.has_esrgan() else "нет"))
+            if ai_tools.has_sd():
+                mdl = ai_tools.sd_model_path()
+                parts.append("генератор: есть, модель " +
+                             ("загружена" if mdl else "НЕ скачана (~2 ГБ)"))
+            else:
+                parts.append("генератор: нет")
+            self.img_eng_lbl.configure(text="   |   ".join(parts))
+            if ai_tools.has_sd() and ai_tools.sd_model_path():
+                self.img_sd_btn.configure(state="disabled", text="Генератор установлен")
+        except Exception as e:
+            self.img_eng_lbl.configure(text="движки: не проверить (%s)" % str(e)[:60])
+
+    def _img_install_sd(self):
+        def target():
+            try:
+                from videotools import ai_tools
+                if not ai_tools.has_sd():
+                    self._img_log("качаю stable-diffusion.cpp (Vulkan)...")
+                    ok = ai_tools.install_sd(progress_callback=self._img_sd_prog,
+                                             cancel_check=self._check_cancel)
+                    if not ok:
+                        self.root.after(0, lambda: self._error("не удалось скачать движок"))
+                        return
+                    self._img_log("движок установлен")
+                self._img_log("качаю модель SD1.5 (~2 ГБ, можно прервать и продолжить позже)...")
+                p = ai_tools.download_sd_model(progress_callback=self._img_sd_prog,
+                                               cancel_check=self._check_cancel)
+                if p:
+                    self._img_log("модель готова: " + os.path.basename(p))
+                    self.root.after(0, lambda: self._done_img("генератор установлен"))
+                else:
+                    self._img_log("отменено (прогресс докачки сохранён)")
+            except Exception as e:
+                self.root.after(0, lambda: self._error("установка: %s" % str(e)[:300]))
+            self.root.after(0, self._img_refresh_engines)
+        self._run_in_thread(target)
+
+    def _img_sd_prog(self, pct, msg=""):
+        self._progress(pct, msg)
+
+    def _done_img(self, text):
+        self.root.after(0, lambda: self.progress.configure(value=100))
+        self.root.after(0, lambda: self.status_var.set("Готово"))
+        self.root.after(0, lambda: self.result_var.set(text))
+
+    def _img_out_path(self, suffix):
+        src = self.img_file.get().strip()
+        base, ext = os.path.splitext(src)
+        if ext.lower() not in (".png", ".jpg", ".jpeg", ".bmp", ".webp"):
+            base = src
+        return base + suffix + ".png"
+
+    def _img_analyze(self):
+        path = self.img_file.get().strip()
+        if not os.path.isfile(path):
+            messagebox.showwarning("Файл", "Выберите картинку"); return
+
+        def target():
+            try:
+                from videotools.advisor import prescribe_image
+                r = prescribe_image(path)
+                def show():
+                    self.img_adv.configure(state="normal")
+                    self.img_adv.delete("1.0", "end")
+                    sig = r["signals"]
+                    self.img_adv.insert("end", "метрики: %dx%d, плоскость %.2f, "
+                                        "резкость %.2f, шум %.2f\n" % (
+                                            sig["w"], sig["h"], sig["flat"],
+                                            sig["sharp"], sig["noise"]))
+                    for reason in r["reasons"]:
+                        self.img_adv.insert("end", "  - " + reason + "\n")
+                    if r["steps"]:
+                        ops = ", ".join(st["op"] for st in r["steps"])
+                        self.img_adv.insert("end", "шаги: " + ops + "\n")
+                    self.img_adv.configure(state="disabled")
+                    self._img_advice = r["steps"]
+                    self.img_go_btn.configure(
+                        state="normal" if r["steps"] else "disabled")
+                self.root.after(0, show)
+                self._img_log("совет получен: %d шагов" % len(r["steps"]))
+            except Exception as e:
+                self.root.after(0, lambda: self._error("анализ: %s" % str(e)[:300]))
+        self._run_in_thread(target)
+
+    def _img_run_advice(self):
+        src = self.img_file.get().strip()
+        if not os.path.isfile(src) or not self._img_advice:
+            return
+        dst = self._img_out_path("_fixed")
+
+        def target():
+            try:
+                from videotools.ops import run_recipe
+                out, rep = run_recipe(src, dst, self._img_advice,
+                                      on_log=self._img_log,
+                                      progress=self._progress,
+                                      cancel_check=self._check_cancel)
+                if out and os.path.isfile(out):
+                    self._img_log("готово: " + out)
+                    self.root.after(0, lambda: self._done_img(out))
+                else:
+                    self.root.after(0, lambda: self._error("не получилось"))
+            except Exception as e:
+                self.root.after(0, lambda: self._error("рецепт: %s" % str(e)[:300]))
+        self._run_in_thread(target)
+
+    def _img_clean(self):
+        src = self.img_file.get().strip()
+        if not os.path.isfile(src):
+            messagebox.showwarning("Файл", "Выберите картинку"); return
+        dst = self._img_out_path("_clean")
+
+        def target():
+            try:
+                from videotools.imgops import image_clean
+                image_clean(src, dst, on_log=self._img_log,
+                            progress=self._progress,
+                            cancel_check=self._check_cancel)
+                self.root.after(0, lambda: self._done_img(dst))
+            except Exception as e:
+                self.root.after(0, lambda: self._error("чистка: %s" % str(e)[:300]))
+        self._run_in_thread(target)
+
+    def _img_enhance(self):
+        src = self.img_file.get().strip()
+        if not os.path.isfile(src):
+            messagebox.showwarning("Файл", "Выберите картинку"); return
+        dst = self._img_out_path("_ai")
+        scale = int(self.img_scale.get() or 2)
+        keep = self.img_keep.get()
+
+        def target():
+            try:
+                from videotools.imgops import image_enhance
+                image_enhance(src, dst, scale=scale, detail_keep=keep,
+                              on_log=self._img_log, progress=self._progress,
+                              cancel_check=self._check_cancel)
+                self.root.after(0, lambda: self._done_img(dst))
+            except Exception as e:
+                self.root.after(0, lambda: self._error("улучшение: %s" % str(e)[:300]))
+        self._run_in_thread(target)
+
+    def _img_generate(self):
+        prompt = self.img_prompt.get().strip()
+        if not prompt:
+            messagebox.showwarning("Промт", "Напишите, что нарисовать"); return
+        ref = self.img_ref.get().strip() or None
+        if ref and not os.path.isfile(ref):
+            messagebox.showwarning("Референс", "Файл референса не найден"); return
+        try:
+            w, h = (int(x) for x in self.img_size.get().lower().split("x"))
+        except Exception:
+            w = h = 512
+        folder = os.path.dirname(self.img_file.get().strip()) or os.path.expanduser("~")
+        import time as _t
+        dst = os.path.join(folder, "gen_" + _t.strftime("%Y%m%d_%H%M%S") + ".png")
+        steps = int(self.img_steps.get() or 18)
+        seed = int(self.img_seed.get())
+        strength = self.img_strength.get() / 100.0
+
+        def target():
+            try:
+                from videotools.imgops import generate_image
+                generate_image(prompt, dst, ref=ref, width=w, height=h,
+                               steps=steps, seed=seed, strength=strength,
+                               on_log=self._img_log, progress=self._progress,
+                               cancel_check=self._check_cancel)
+                self.root.after(0, lambda: self._done_img(dst))
+            except Exception as e:
+                self.root.after(0, lambda: self._error("генерация: %s" % str(e)[:300]))
+        self._run_in_thread(target)
+
 
     def _nr_model_hint(self):
         try:
