@@ -43,7 +43,8 @@ def base_dir():
 
 def esrgan_exe():
     d = os.path.join(base_dir(), ESRGAN_DIR)
-    want = ("realesrgan-ncnn-vulkan.exe", "realesrgan-ncnn-vulkan")
+    want = (("realesrgan-ncnn-vulkan", "realesrgan-ncnn-vulkan.exe")
+            if os.name != "nt" else ("realesrgan-ncnn-vulkan.exe",))
     for root, _dirs, files in os.walk(d):
         for w in want:
             if w in files:
@@ -69,7 +70,8 @@ def esrgan_available_models():
 
 def rife_exe():
     d = os.path.join(base_dir(), RIFE_DIR)
-    want = ("rife-ncnn-vulkan.exe", "rife-ncnn-vulkan")
+    want = (("rife-ncnn-vulkan", "rife-ncnn-vulkan.exe")
+            if os.name != "nt" else ("rife-ncnn-vulkan.exe",))
     for root, _dirs, files in os.walk(d):
         for w in want:
             if w in files:
@@ -100,7 +102,8 @@ def has_rife():
 
 def sd_cli():
     d = os.path.join(base_dir(), "sd")
-    want = ("sd-cli.exe", "sd-cli")
+    want = (("sd-cli", "sd-cli.exe") if os.name != "nt"
+            else ("sd-cli.exe",))
     for root_, _dirs, files in os.walk(d):
         for w in want:
             if w in files:
