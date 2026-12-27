@@ -109,6 +109,41 @@ def generatorness(path):
     return round(float(np.clip((nonlin - 0.40) / 0.50, 0.0, 1.0)), 2)
 
 
+def crop_margins(path):
+    """(dx, dy): чёрные поля по cropdetect на первых 60 кадрах."""
+    import re
+    import subprocess
+    from collections import Counter
+    ff = find_ffmpeg()
+    info = get_info(path)
+    W, H = int(info.get("width") or 0), int(info.get("height") or 0)
+    if not W or not H:
+        return 0, 0
+    r = subprocess.run([ff, "-hide_banner", "-i", path, "-map", "v:0",
+                        "-vf", "cropdetect=24:16:0", "-frames:v", "60",
+                        "-an", "-f", "null", "-"],
+                       capture_output=True, text=True,
+                       encoding="utf-8", errors="replace")
+    crops = re.findall(r"crop=(\d+):(\d+):(\d+):(\d+)", r.stderr or "")
+    if not crops:
+        return 0, 0
+    w, h, _x, _y = max(Counter(crops).items(), key=lambda kv: kv[1])[0]
+    return max(0, W - int(w)), max(0, H - int(h))
+
+
+def luma_stats(path):
+    """(средняя, размах p5-p95) яркости по 240px сэмплам."""
+    fr = _sample_frames(path, n=3, size=240)
+    if not fr:
+        return 128.0, 128.0
+    vals = [float(a.mean(axis=2).mean()) for a in fr]
+    rngs = []
+    for a in fr:
+        g = a.mean(axis=2).ravel()
+        rngs.append(float(np.percentile(g, 95) - np.percentile(g, 5)))
+    return float(np.mean(vals)), float(np.mean(rngs))
+
+
 def sharpness(path):
     """0..1: Лапласиан на нормированной яркости.
     <0.35 — мыло (апскейл есть что вытягивать); >0.8 — и так резко."""
@@ -186,6 +221,8 @@ def prescribe(path, analysis=None, screen_fps=60):
     flat = flatness(path)
     sharp = sharpness(path)
     gen = generatorness(path)
+    barx, bary = crop_margins(path)
+    lmean, lrang = luma_stats(path)
     reasons = []
     st = {
         "target_fps": (min(screen_fps, 48) if 0 < s["src_fps"] < 15
@@ -214,6 +251,16 @@ def prescribe(path, analysis=None, screen_fps=60):
     elif s["static_share"] > 0.25:
         reasons.append("Есть длинные неподвижные куски — не буду растягивать на них "
                        "обработку, время достанется движению")
+
+    # --- геометрия/свет: дешёвые победы ---------------------------------------
+    do_crop = barx >= 24 or bary >= 24
+    if do_crop:
+        reasons.append(f"По краям кадра чёрные полосы {barx}x{bary} пикселя — "
+                       "срежу: на них ушло ~30% разрешения и внимания зрителя")
+    dull = lmean < 85 or lrang < 55
+    if dull:
+        reasons.append(f"Картинка серая (средняя яркость {lmean:.0f}, размах "
+                       f"{lrang:.0f}) — выровняю свет и добавлю немного цвета")
 
     # --- генеративность: кому принадлежат артефакты ---------------------------
     if gen is not None and gen >= 0.60:
@@ -323,6 +370,13 @@ def prescribe(path, analysis=None, screen_fps=60):
         steps.append({"op": "line_clean",
                       "why": "ровные линии без роста пикселей (флэт-арт)",
                       "params": {}})
+    if do_crop:
+        steps.insert(0, {"op": "crop_black",
+                         "why": "съесть чёрные поля (экономит и пиксели, и время)",
+                         "params": {}})
+    if dull:
+        steps.append({"op": "color_pop", "why": "вернуть свет и цвет",
+                      "params": {"sat": 1.12}})
     recipe = {"name": "auto", "source": os.path.basename(path),
               "steps": steps}
     try:
@@ -334,7 +388,9 @@ def prescribe(path, analysis=None, screen_fps=60):
         pass
 
     return {"settings": st, "reasons": reasons, "recipe": recipe,
-            "signals": {**s, "flat": round(flat, 2), "sharp": round(sharp, 2)}}
+            "signals": {**s, "flat": round(flat, 2), "sharp": round(sharp, 2),
+                        "bars": [barx, bary], "luma": round(lmean),
+                        "range": round(lrang)}}
 
 
 # ---------------------------------------------------------------------------

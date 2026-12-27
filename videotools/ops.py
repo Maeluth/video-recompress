@@ -27,10 +27,23 @@ ORDER = ["denoise", "interpolate", "upscale", "line_clean"]
 # 2026-12: RIFE 800px GPU ~0.05c, iGPU ~1.2c; ESRGAN anime-x4 GPU ~2.3c,
 # iGPU(ncnn) ~43c; ffmpeg-цепочки на iGPU масштабируются с пикселями.
 COST = {
+    # (мс/кадр GPU, мс/кадр ноутбук); для картинок/звука ~= на весь файл
     "denoise":     (20,   150),
     "interpolate": (50,  1200),
     "upscale":     (2300, 43000),
     "line_clean":  (40,   350),
+    "deband":      (10,    80),
+    "deflicker":   (15,   120),
+    "color_pop":   (12,   100),
+    "crop_black":  (10,    90),
+    "image_enhance":    (2300, 90000),
+    "image_clean":      (300,  3000),
+    "image_levels":     (5,    40),
+    "image_binarize":   (30,   250),
+    "image_crop_border": (20,  150),
+    "generate_image":   (3000, 45000),
+    "audio_denoise":    (20,   90),
+    "audio_normalize":  (120,  600),
 }
 
 
