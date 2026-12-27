@@ -44,6 +44,7 @@ COST = {
     # цена генерации ~квадратична по пикселям: 384^2=37c, 512x768=1050c на Iris Xe
     "generate_image":   (3000, 120000),
     "audio_denoise":    (20,   90),
+    "audio_declip":     (30,  140),
     "audio_normalize":  (120,  600),
 }
 
@@ -352,6 +353,13 @@ def _img_crop_shim(src, dst, tol=12, pad=8, on_log=None, progress=None,
                              progress=progress, cancel_check=cancel_check)
 
 
+def _audio_declip_shim(src, dst, on_log=None, progress=None,
+                       cancel_check=None):
+    from .audio import audio_declip
+    return audio_declip(src, dst, on_log=on_log, progress=progress,
+                        cancel_check=cancel_check)
+
+
 def _audio_dn_shim(src, dst, strength="medium", on_log=None, progress=None,
                    cancel_check=None):
     from .audio import audio_denoise_standalone
@@ -412,6 +420,9 @@ OPS = {
     "image_crop_border": dict(title="Отрезать поля", fn=_img_crop_shim,
                               needs="none", domain="image",
                               desc="снять ровный фон по краям (сканы/скрины)"),
+    "audio_declip": dict(title="Убрать треск клиппинга", fn=_audio_declip_shim,
+                         needs="ffmpeg", domain="audio",
+                         desc="adeclip: чинит порезанные на пиках записи"),
     "audio_denoise": dict(title="Убрать шум в звуке", fn=_audio_dn_shim,
                           needs="ffmpeg", domain="audio",
                           desc="afftdn light/medium/strong, видео не трогает"),

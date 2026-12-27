@@ -519,7 +519,8 @@ def main():
                                    "image_clean", "generate_image",
                                    "image_levels", "image_binarize",
                                    "image_crop_border", "audio_normalize",
-                                   "audio_denoise", "deband", "deflicker",
+                                   "audio_denoise", "audio_declip",
+                                   "deband", "deflicker",
                                    "color_pop", "crop_black", "list"])
     op.add_argument("input", nargs="?")
     op.add_argument("-o", "--output")

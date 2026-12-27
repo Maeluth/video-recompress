@@ -73,6 +73,12 @@ BUILTIN_RECIPES = {
     "тусклое фото оживить": dict(
         description="Серое фото: свет ровняем, шум не трогаем",
         steps=[{"op": "image_levels", "cutoff": 1}]),
+    "треск в запись починить": dict(
+        description="Запись хрипит/трещит на громких местах: декаппинг, "
+                    "потом шум и громкость",
+        steps=[{"op": "audio_declip"},
+               {"op": "audio_denoise", "strength": "light"},
+               {"op": "audio_normalize", "target_i": -16.0}]),
     "запись без шипения": dict(
         description="Голосовая дорожка: шум фона долой, затем громкость в норму",
         steps=[{"op": "audio_denoise", "strength": "medium"},

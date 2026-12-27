@@ -194,6 +194,32 @@ def audio_denoise_standalone(src, dst, strength="medium", on_log=None,
     return dst, "audio_denoise (%s)" % strength
 
 
+def audio_declip(src, dst, on_log=None, progress=None, cancel_check=None):
+    """Починить клиппинг (треск нарезанного пика) - adeclip. Видео copy."""
+    import subprocess
+    prog = progress or (lambda p, m="": None)
+    if not _has_audio(src):
+        raise RuntimeError("в файле нет аудиодорожки")
+    ffmpeg = find_ffmpeg()
+    prog(10, "деклиппинг...")
+    r = subprocess.run([ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
+                        "-i", src, "-map", "0:v:0", "-map", "0:a:0",
+                        "-c:v", "copy", "-af", "adeclip",
+                        "-ar", "48000", "-c:a", "aac", "-b:a", "192k", dst],
+                       capture_output=True, text=True,
+                       encoding="utf-8", errors="replace")
+    if r.returncode != 0:
+        r2 = subprocess.run([ffmpeg, "-hide_banner", "-loglevel", "error",
+                             "-y", "-i", src, "-vn", "-af", "adeclip",
+                             "-ar", "48000", dst],
+                            capture_output=True, text=True,
+                            encoding="utf-8", errors="replace")
+        if r2.returncode != 0:
+            raise RuntimeError("adeclip: " + (r.stderr or r2.stderr)[:300])
+    prog(100, "готово")
+    return dst, "audio_declip (adeclip)"
+
+
 def audio_normalize_auto(src, dst, target_i=-16.0, target_tp=-1.5,
                          on_log=None, progress=None, cancel_check=None):
     """Двухпроходная EBU-подобная нормализация: измеряем -> точим линейно.
