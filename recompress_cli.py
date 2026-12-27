@@ -244,7 +244,7 @@ def cmd_ops(args):
     entry = ops_mod.OPS.get(name)
     if not entry:
         print("нет такой операции:", args.op); return
-    if not os.path.isfile(args.input):
+    if not os.path.isfile(args.input) and not os.path.isdir(args.input):
         print("нет файла:", args.input); return
     dst = args.output or (os.path.splitext(args.input)[0] + f"_{name}.mp4")
     kw = {}
@@ -280,6 +280,33 @@ def cmd_ops(args):
         kw = dict(sat=args.sat)
     elif name == "deflicker":
         kw = dict(size=args.flick_size)
+    if os.path.isdir(args.input):
+        # батч: папка картинок/видео -> операция над каждым файлом
+        exts = (".png", ".jpg", ".jpeg", ".bmp", ".webp") if (
+            entry.get("domain") == "image") else (
+            ".mp4", ".mkv", ".mov", ".avi", ".webm", ".gif")
+        files = [f for f in sorted(os.listdir(args.input))
+                 if f.lower().endswith(exts)
+                 and not any(os.path.splitext(f)[0].endswith("_" + k)
+                             for k in ops_mod.OPS)]
+        if not files:
+            print("в папке нет подходящих файлов"); return
+        od = args.output if (args.output and os.path.isdir(args.output)) \
+            else os.path.join(args.input, "vt_" + name)
+        os.makedirs(od, exist_ok=True)
+        sfx = ".png" if entry.get("domain") == "image" else ".mp4"
+        okc = 0
+        for i, f in enumerate(files, 1):
+            d_out = os.path.join(od, os.path.splitext(f)[0] + "_" + name + sfx)
+            print("[%d/%d] %s" % (i, len(files), f))
+            try:
+                entry["fn"](os.path.join(args.input, f), d_out,
+                            on_log=lambda m: print("   " + m), **kw)
+                okc += 1
+            except Exception as e:
+                print("   пропуск:", str(e)[:150])
+        print("готово %d/%d -> %s" % (okc, len(files), od))
+        return
     out, rep = entry["fn"](args.input, dst, on_log=lambda m: print("  " + m), **kw)
     if out:
         print("->", out)

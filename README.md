@@ -51,8 +51,9 @@ CLI — три входа у каждой операции (DESIGN.md):
 
 ```bash
 python recompress_cli.py op list
-python recompress_cli.py op --op image_clean in.png -o out.png
-python recompress_cli.py op --op audio_normalize film.mp4 -o film_norm.mp4 --lufs -16
+python recompress_cli.py op image_clean in.png
+python recompress_cli.py op audio_normalize film.mp4 -o film_norm.mp4 --lufs -16
+python recompress_cli.py op image_levels C:\пиктоги            # батч по папке
 python recompress_cli.py prescribe video.mp4        # советник -> рецепт
 python recompress_cli.py apply recipe.json in.mp4 out.mp4
 ```
