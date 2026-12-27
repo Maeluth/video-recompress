@@ -1,36 +1,82 @@
-# Video Recompress
+# |\T/| Video Toolkit
 
-Video compression GUI tool with tkinter interface and ffmpeg backend. Supports batch processing, presets, and real-time preview.
+Ящик инструментов для видео, картинок и звука: сотни приёмов, готовые
+пресеты, авто-советник — и никакой платы за AI-сервисы. Работает локально
+(ffmpeg + лёгкие нейродвижки), всё открыто.
 
-## Setup
+## Возможности
 
-1. Install FFmpeg:
-   - **Windows**: Download from https://ffmpeg.org/download.html and add to PATH
-   - **macOS**: `brew install ffmpeg`
-   - **Linux**: `sudo apt install ffmpeg`
+**Видео**
+- Сжатие (пресеты GPU/CPU), резка, склейка, фильтры, конвертация,
+  стабилизация, геометрия, хромакей, водяные знаки, субтитры, GIF, очередь
+- Нейро-восстановление: интерполяция движения (RIFE) с «живой» плавностью
+  (easing по ключевым кадрам), нейро-апскейл (Real-ESRGAN) с подмесом
+  оригинала, анти-дрожание (TTA) для AI-генераций
+- Советник: смотрит файл (fps, паузы, генеративность, плоскость, резкость)
+  и выписывает редактируемый рецепт — хорошему источнику говорит «не трогай»
 
-2. Install dependencies:
-   ```bash
-   pip install -r requirements.txt
-   ```
+**Картинки**
+- Нейро-улучшение одиночных изображений + blend оригинала
+- Чистка линий без роста пикселей (флэт-арт, скрины)
+- Генерация из текста и вариации по референсу (stable-diffusion.cpp,
+  Vulkan, ~30 сек на офисном ноутбуке)
+- Скан-документы: поля, свет, ч/б (адаптивный порог Оцу)
 
-3. Run:
-   ```bash
-   python recompress_app.py
-   ```
+**Звук**
+- Точная двухпроходная нормализация громкости (EBU, цель в LUFS)
+- Шумоподавление без перекодирования видео, фейды, эквалайзер, компрессор
 
-## Features
+**Рецепты** — любая цепочка шагов из всех доменов сразу:
+`промт -> картинка -> нейро x2 -> чистка` или
+`интерполяция -> апскейл -> громкость в норму`. 9 встроенных пресетов,
+свои сохраняются; один и тот же рецепт исполняется из GUI, CLI и файла.
 
-- Tkinter GUI interface
-- Batch video compression
-- Preset-based encoding (fast/balanced/quality)
-- GPU-accelerated pipeline (NVENC, VAAPI)
-- Video trimming, filters, watermarks
-- Conversion between formats
-- Subtitle embedding
+## Быстрый старт
 
-## Requirements
+Скачать `VideoToolkit.exe` из Releases, положить рядом папку `ai_engines`
+(или скачать движки кнопками во вкладках «Нейро»/«Картинки»), запустить.
+Режимы: «простой» и «разработчик». Интерфейс русский, drag-and-drop файлов.
 
-- Python 3.10+
-- FFmpeg installed and in PATH
-- Optional: NVIDIA GPU for hardware acceleration
+Нужен только FFmpeg (встроен в exe-сборку рядом; из исходников — в PATH).
+
+## Из исходников
+
+```bash
+pip install -r requirements.txt
+python recompress_gui.py        # GUI
+python recompress_cli.py --help # CLI
+```
+
+CLI — три входа у каждой операции (DESIGN.md):
+
+```bash
+python recompress_cli.py op list
+python recompress_cli.py op --op image_clean in.png -o out.png
+python recompress_cli.py op --op audio_normalize film.mp4 -o film_norm.mp4 --lufs -16
+python recompress_cli.py prescribe video.mp4        # советник -> рецепт
+python recompress_cli.py apply recipe.json in.mp4 out.mp4
+```
+
+## Сборка exe
+
+```bash
+python -m PyInstaller --noconfirm --clean --onefile --windowed \
+  --name VideoToolkit --icon icon.ico --collect-all tkinterdnd2 \
+  --collect-all sv_ttk --hidden-import numpy \
+  --hidden-import videotools.advisor --hidden-import videotools.ops \
+  --hidden-import videotools.imgops recompress_gui.py
+```
+
+## Архитектура и планы
+
+- `DESIGN.md` — законы ящика (операция = файл в/файл из, свободное
+  смешение, «не навреди») и карта развития
+- `ROADMAP.md` — волны операций (что добавляем и как правильно)
+- `DEVNOTES.md` — ловушки, на которых мы уже наступили
+- `gpu/` — сценарии аренды сервера (4090) для тяжёлых прогонов
+
+## Лицензия и автор
+
+Maeluth. Движки: ffmpeg (LGPL/GPL), Real-ESRGAN (BSD-3), RIFE (BSD-3),
+stable-diffusion.cpp (MIT) — остаются собственными проектами,
+подтягиваются отдельными файлами.

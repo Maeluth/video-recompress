@@ -2905,10 +2905,23 @@ if {esc}ERRORLEVEL{esc}{esc} NEQ 0 (
                       text="%d%%" % int(float(v)))).pack(side="left")
         self.img_keep_lbl = ttk.Label(f_ops, text="45%", width=4)
         self.img_keep_lbl.pack(side="left")
+        f_ops2 = ttk.Frame(tab)
+        f_ops2.grid(row=4, column=0, columnspan=3, sticky="w", padx=12,
+                    pady=(2, 0))
+        ttk.Button(f_ops2, text="Свет", command=self._img_levels)\
+            .pack(side="left")
+        ttk.Button(f_ops2, text="Поля", command=self._img_crop)\
+            .pack(side="left", padx=6)
+        ttk.Button(f_ops2, text="Ч/Б скан", command=self._img_bin)\
+            .pack(side="left")
+        ttk.Button(f_ops2, text="Документ целиком", command=self._img_doc)\
+            .pack(side="left", padx=6)
+        ttk.Label(f_ops2, text="(для фото документов/скринов)",
+                  font=("Segoe UI", 8), foreground="#888").pack(side="left")
 
         # --- генерация ---
         f_gen = ttk.LabelFrame(tab, text="Картинка из текста", padding=6)
-        f_gen.grid(row=4, column=0, columnspan=3, sticky="ew", padx=12, pady=4)
+        f_gen.grid(row=5, column=0, columnspan=3, sticky="ew", padx=12, pady=4)
         row1 = ttk.Frame(f_gen)
         row1.pack(fill="x")
         ttk.Label(row1, text="Промт:").pack(side="left")
@@ -2957,8 +2970,8 @@ if {esc}ERRORLEVEL{esc}{esc} NEQ 0 (
                   font=("Segoe UI", 8), foreground="#888").pack(anchor="w")
 
         logf = ttk.LabelFrame(tab, text="Журнал", padding=4)
-        logf.grid(row=5, column=0, columnspan=3, sticky="nsew", padx=12, pady=4)
-        tab.rowconfigure(5, weight=1)
+        logf.grid(row=6, column=0, columnspan=3, sticky="nsew", padx=12, pady=4)
+        tab.rowconfigure(6, weight=1)
         self.img_logw = tk.Text(logf, height=6, wrap="word", font=("Consolas", 9),
                                 state="disabled")
         self.img_logw.pack(fill="both", expand=True)
@@ -3124,6 +3137,54 @@ if {esc}ERRORLEVEL{esc}{esc} NEQ 0 (
                 self.root.after(0, lambda: self._done_img(dst))
             except Exception as e:
                 self.root.after(0, lambda: self._error("улучшение: %s" % str(e)[:300]))
+        self._run_in_thread(target)
+
+    def _img_simple(self, op_name, suffix, title):
+        src = self.img_file.get().strip()
+        if not os.path.isfile(src):
+            messagebox.showwarning("Файл", "Выберите картинку"); return
+        dst = self._img_out_path(suffix)
+
+        def target():
+            try:
+                from videotools.ops import OPS
+                OPS[op_name]["fn"](src, dst, on_log=self._img_log,
+                                   progress=self._progress,
+                                   cancel_check=self._check_cancel)
+                self.root.after(0, lambda: self._done_img(dst))
+            except Exception as e:
+                self.root.after(0, lambda: self._error("%s: %s" % (title, str(e)[:300])))
+        self._run_in_thread(target)
+
+    def _img_levels(self):
+        self._img_simple("image_levels", "_light", "свет")
+
+    def _img_crop(self):
+        self._img_simple("image_crop_border", "_crop", "поля")
+
+    def _img_bin(self):
+        self._img_simple("image_binarize", "_bw", "бинаризация")
+
+    def _img_doc(self):
+        src = self.img_file.get().strip()
+        if not os.path.isfile(src):
+            messagebox.showwarning("Файл", "Выберите фото документа"); return
+        dst = self._img_out_path("_doc")
+
+        def target():
+            try:
+                from videotools.recipes import load_recipe
+                from videotools.ops import run_recipe
+                steps = load_recipe("скан в читалку")["steps"]
+                out, rep = run_recipe(src, dst, steps, on_log=self._img_log,
+                                      progress=self._progress,
+                                      cancel_check=self._check_cancel)
+                if out and os.path.isfile(out):
+                    self.root.after(0, lambda: self._done_img(out))
+                else:
+                    self.root.after(0, lambda: self._error("не вышло"))
+            except Exception as e:
+                self.root.after(0, lambda: self._error("документ: %s" % str(e)[:300]))
         self._run_in_thread(target)
 
     def _img_generate(self):
