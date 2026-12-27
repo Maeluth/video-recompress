@@ -2885,6 +2885,10 @@ if {esc}ERRORLEVEL{esc}{esc} NEQ 0 (
         bf.grid(row=9, column=0, columnspan=3, pady=6, padx=12, sticky="w")
         ttk.Button(bf, text="Автопилот (советник)", command=self._nr_autopilot)\
             .pack(side="left")
+        self.nr_recipe_btn = ttk.Button(bf, text="Выполнить рецепт",
+                                        command=self._nr_run_recipe,
+                                        state="disabled")
+        self.nr_recipe_btn.pack(side="left", padx=8)
         ttk.Button(bf, text="Только анализ движения", command=self._nr_analyze).pack(side="left", padx=8)
         ttk.Button(bf, text="Восстановить", command=self._nr_run).pack(side="left", padx=8)
         ttk.Button(bf, text="Отмена",
@@ -3463,7 +3467,13 @@ if {esc}ERRORLEVEL{esc}{esc} NEQ 0 (
                     friendly = {"interpolate": "верну плавность движения",
                                 "upscale": "подниму чёткость/разрешение",
                                 "line_clean": "выровняю линии (без раздувания)",
-                                "denoise": "уберу дрожь и шум"}
+                                "denoise": "уберу дрожь и шум",
+                                "crop_black": "срежу чёрные поля",
+                                "color_pop": "выровняю свет и цвет",
+                                "deband": "сглажу ступени на градиентах",
+                                "deflicker": "успокою мерцание яркости",
+                                "audio_normalize": "громкость в стандарт",
+                                "audio_denoise": "уберу шум в звуке"}
                     sig = r["signals"]
                     self._nr_log_line(
                         f"  [плоскостность={sig.get('flat')} "
@@ -3480,6 +3490,12 @@ if {esc}ERRORLEVEL{esc}{esc} NEQ 0 (
                         self._nr_log_line(f"  {i}. {op_f}   ({st_['op']})")
                         if st_.get("why"):
                             self._nr_log_line(f"      зачем: {st_['why']}")
+                    self._nr_recipe = steps
+
+                    def _gate():
+                        self.nr_recipe_btn.configure(
+                            state="normal" if steps else "disabled")
+                    self.root.after(0, _gate)
                     self._nr_log_line("Поля вкладки уже настроены под этот план — "
                                       "жми «Восстановить» или меняй как хочешь.")
                     self.progress.configure(value=100)
@@ -3488,6 +3504,31 @@ if {esc}ERRORLEVEL{esc}{esc} NEQ 0 (
                 self.root.after(0, apply)
             except Exception as ex:
                 self._error(str(ex))
+        self._run_in_thread(target)
+
+    def _nr_run_recipe(self):
+        """Полный цикл: советник выписал список операций - исполняем как есть."""
+        path = self.nr_file.get().strip()
+        steps = getattr(self, "_nr_recipe", None)
+        if not os.path.isfile(path) or not steps:
+            return
+        dst = os.path.splitext(path)[0] + "_rec.mp4"
+
+        def target():
+            try:
+                from videotools.ops import run_recipe
+                out, rep = run_recipe(path, dst, steps,
+                                      on_log=self._nr_log_line,
+                                      progress=self._progress,
+                                      cancel_check=self._check_cancel)
+                if out and os.path.isfile(out):
+                    self._nr_log_line("рецепт исполнен: " + out)
+                    self.root.after(0, lambda: self._done(
+                        os.path.getsize(path), os.path.getsize(out), out))
+                else:
+                    self.root.after(0, lambda: self._error(rep or "пусто"))
+            except Exception as e:
+                self.root.after(0, lambda: self._error("рецепт: %s" % str(e)[:300]))
         self._run_in_thread(target)
 
     def _nr_run(self):
