@@ -174,6 +174,90 @@ def op_upscale(src, dst, scale=2, model="realesr-animevideov3",
         shutil.rmtree(wd, ignore_errors=True)
 
 
+def _vf_pass(src, dst, vf, label, on_log=None, progress=None,
+             cancel_check=None, crf=17):
+    """Однопроходная ffmpeg-фильтроперация: качество-страховка crf17, звук copy."""
+    import subprocess
+    from .ffmpeg import find_ffmpeg
+    _open_log(on_log)
+    prog = progress or (lambda p, m="": None)
+    ff = find_ffmpeg()
+    prog(5, label)
+    base = [ff, "-hide_banner", "-loglevel", "error", "-y", "-i", src,
+            "-vf", vf, "-c:v", "libx264", "-preset", "medium", "-crf", str(crf)]
+    r = subprocess.run(base + ["-c:a", "copy", "-movflags", "+faststart", dst],
+                       capture_output=True, text=True,
+                       encoding="utf-8", errors="replace")
+    if r.returncode != 0:
+        # кодек звука не дружит с контейнером — перекодируем aac
+        r = subprocess.run(base + ["-c:a", "aac", "-b:a", "192k",
+                                   "-movflags", "+faststart", dst],
+                           capture_output=True, text=True,
+                           encoding="utf-8", errors="replace")
+    prog(100, "готово")
+    if r.returncode != 0 or not os.path.exists(dst) or os.path.getsize(dst) < 1000:
+        if os.path.exists(dst):
+            os.remove(dst)
+        raise RuntimeError(label + ": " + (r.stderr or "")[:300])
+    return dst, label
+
+
+def op_deband(src, dst, on_log=None, progress=None, cancel_check=None):
+    return _vf_pass(src, dst, "deband=1thr=0.02:2thr=0.02:3thr=0.02:4thr=0.02",
+                    "deband (ступени градиентов сглажены)", on_log, progress,
+                    cancel_check)
+
+
+def op_deflicker(src, dst, size=10, on_log=None, progress=None,
+                 cancel_check=None):
+    return _vf_pass(src, dst, "deflicker=mode=pm:size=%d" % int(size),
+                    "deflicker (мерцание яркости уравнено)", on_log, progress,
+                    cancel_check)
+
+
+def op_color_pop(src, dst, sat=1.12, on_log=None, progress=None,
+                 cancel_check=None):
+    return _vf_pass(src, dst,
+                    "normalize=strength=0.5,eq=saturation=%.2f" % float(sat),
+                    "color_pop (свет ровный, цвет сочнее)", on_log, progress,
+                    cancel_check)
+
+
+def op_crop_black(src, dst, margin=16, on_log=None, progress=None,
+                  cancel_check=None):
+    """Найти и отрезать чёрные поля (cropdetect по 120 кадрам)."""
+    import re
+    import subprocess
+    from .ffmpeg import find_ffmpeg
+    log = _open_log(on_log)
+    prog = progress or (lambda p, m="": None)
+    ff = find_ffmpeg()
+    prog(5, "ищем поля...")
+    r = subprocess.run([ff, "-hide_banner", "-i", src, "-map", "v:0",
+                        "-vf", "cropdetect=24:16:0", "-frames:v", "120",
+                        "-an", "-f", "null", "-"],
+                       capture_output=True, text=True,
+                       encoding="utf-8", errors="replace")
+    crops = re.findall(r"crop=(\d+):(\d+):(\d+):(\d+)", r.stderr or "")
+    info = get_info(src)
+    W, H = int(info.get("width") or 0), int(info.get("height") or 0)
+    if not crops or not W:
+        shutil.copy2(src, dst)
+        return dst, "crop_black: не измерено, оставлен оригинал"
+    # медианный кадр: самый частый вариант
+    from collections import Counter
+    w, h, x, y = max(Counter(crops).items(), key=lambda kv: kv[1])[0]
+    w, h, x, y = int(w), int(h), int(x), int(y)
+    if W - w < margin and H - h < margin:
+        shutil.copy2(src, dst)
+        log("поля %dx%d не заметны - без изменений" % (W - w, H - h))
+        return dst, "crop_black: полей нет"
+    prog(40, "обрезаю %dx%d+%d+%d" % (w, h, x, y))
+    return _vf_pass(src, dst, "crop=%d:%d:%d:%d" % (w, h, x, y),
+                    "crop_black (%d,%d -> %dx%d)" % (W, H, w, h),
+                    on_log, progress, cancel_check)
+
+
 def op_line_clean(src, dst, on_log=None, progress=None, cancel_check=None):
     """Чистка линий без роста пикселей: bilateral+deband+cas. Флэт-арт друг."""
     _open_log(on_log)
@@ -287,6 +371,18 @@ OPS = {
                            needs="sd", domain="image",
                            desc="промт -> картинка; +референс -> вариация "
                                 "(stable-diffusion.cpp, Vulkan, локально)"),
+    "deband": dict(title="Убрать ступени", fn=op_deband, needs="ffmpeg",
+                   domain="video",
+                   desc="deband: Bands на градиентах (небо/фоны/заливки)"),
+    "deflicker": dict(title="Убрать мерцание", fn=op_deflicker,
+                      needs="ffmpeg", domain="video",
+                      desc="deflicker: скачки яркости между кадрами (слайды, старое)"),
+    "color_pop": dict(title="Цвет оживить", fn=op_color_pop, needs="ffmpeg",
+                      domain="video",
+                      desc="normalize+eq: тусклое видео -> ровный свет и цвет"),
+    "crop_black": dict(title="Отрезать поля", fn=op_crop_black,
+                       needs="ffmpeg", domain="video",
+                       desc="авто-обрезка чёрных полос (cropdetect)"),
     "image_levels": dict(title="Вытянуть свет", fn=_img_levels_shim,
                          needs="none", domain="image",
                          desc="авто-равнение гистограммы: тусклое фото -> живое"),

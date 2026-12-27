@@ -276,6 +276,10 @@ def cmd_ops(args):
         kw = dict(cutoff=args.cutoff)
     elif name == "image_binarize":
         kw = dict(thresh=args.thresh)
+    elif name == "color_pop":
+        kw = dict(sat=args.sat)
+    elif name == "deflicker":
+        kw = dict(size=args.flick_size)
     out, rep = entry["fn"](args.input, dst, on_log=lambda m: print("  " + m), **kw)
     if out:
         print("->", out)
@@ -488,7 +492,8 @@ def main():
                                    "image_clean", "generate_image",
                                    "image_levels", "image_binarize",
                                    "image_crop_border", "audio_normalize",
-                                   "audio_denoise", "list"])
+                                   "audio_denoise", "deband", "deflicker",
+                                   "color_pop", "crop_black", "list"])
     op.add_argument("input", nargs="?")
     op.add_argument("-o", "--output")
     op.add_argument("--fps", type=int, default=None, help="цель для interpolate")
@@ -520,6 +525,8 @@ def main():
     op.add_argument("--thresh", type=int, default=-1,
                     help="image_binarize порог (авто=Оцу)")
     op.add_argument("--cutoff", type=int, default=1, help="image_levels % отсечки")
+    op.add_argument("--sat", type=float, default=1.12, help="color_pop насыщенность")
+    op.add_argument("--flick-size", type=int, default=10, help="deflicker окно")
     op.add_argument("--detail", type=int, default=45, help="% оригинала image_enhance")
 
     # prescribe / apply — советник и исполнитель рецептов (этап B)
