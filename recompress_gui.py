@@ -1505,14 +1505,53 @@ class App:
         ttk.Checkbutton(f6, text="Компрессор (сглаживание пиков, выравнивание громкости)",
                         variable=self.au_compressor).pack(side="left")
 
+        f_ebu = ttk.LabelFrame(tab, text="Громкость по стандарту (точная, 2 прохода)",
+                               padding=6)
+        f_ebu.grid(row=8, column=0, columnspan=3, sticky="ew", padx=12, pady=4)
+        ttk.Label(f_ebu, text="цель, LUFS:").pack(side="left")
+        self.au_lufs = tk.StringVar(value="-16")
+        ttk.Combobox(f_ebu, textvariable=self.au_lufs,
+                     values=["-16", "-14", "-12", "-20", "-23"], width=5).pack(
+            side="left", padx=6)
+        ttk.Label(f_ebu, text="(-16 видео/подкаст, -14 ютуб, -23 ТВ)").pack(side="left")
+        ttk.Button(f_ebu, text="Выровнять громкость",
+                   command=self._run_loudnorm).pack(side="right")
+
         ttk.Label(tab, text="Обработка применяется к аудиодорожке. Видео не перекодируется.",
-                  font=("Segoe UI", 8)).grid(row=8, column=0, columnspan=3, sticky="w", padx=12, pady=(4, 8))
+                  font=("Segoe UI", 8)).grid(row=9, column=0, columnspan=3, sticky="w", padx=12, pady=(4, 8))
 
         bf = ttk.Frame(tab)
-        bf.grid(row=9, column=0, columnspan=3, pady=6, padx=12, sticky="w")
+        bf.grid(row=10, column=0, columnspan=3, pady=6, padx=12, sticky="w")
         ttk.Button(bf, text="Применить", command=self._run_audio).pack(side="left")
         ttk.Button(bf, text="Извлечь аудио (MP3)", command=self._run_extract_audio_tab).pack(side="left", padx=8)
         ttk.Button(bf, text="Отмена", command=lambda: setattr(self, "cancel_flag", True)).pack(side="left", padx=8)
+
+    def _run_loudnorm(self):
+        path = self.au_file.get().strip()
+        if not os.path.isfile(path):
+            messagebox.showwarning("Файл", "Выберите видео или аудио"); return
+        try:
+            target = float(self.au_lufs.get())
+        except ValueError:
+            target = -16.0
+        base, ext = os.path.splitext(path)
+        if ext.lower() not in (".mp4", ".mkv", ".mov", ".avi", ".webm", ".m4v",
+                               ".mp3", ".wav", ".m4a", ".flac", ".ogg", ".aac"):
+            ext = ".mp4"
+        dst = base + "_norm" + ext
+
+        def target_fn():
+            try:
+                from videotools.audio import audio_normalize_auto
+                audio_normalize_auto(path, dst, target_i=target,
+                                     on_log=lambda m: None,
+                                     progress=self._progress,
+                                     cancel_check=self._check_cancel)
+                self.root.after(0, lambda: self._done(os.path.getsize(path),
+                                                      os.path.getsize(dst), dst))
+            except Exception as e:
+                self.root.after(0, lambda: self._error("loudnorm: %s" % str(e)[:300]))
+        self._run_in_thread(target_fn)
 
     def _run_audio(self):
         path = self.au_file.get().strip()
