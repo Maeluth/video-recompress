@@ -286,6 +286,20 @@ def cmd_prescribe(args):
     """Советник: анализ -> объяснения -> рецепт (можно править руками)."""
     import json
     from videotools import advisor
+    ext = os.path.splitext(args.input)[1].lower()
+    if ext in (".png", ".jpg", ".jpeg", ".bmp", ".webp", ".tif", ".tiff"):
+        r = advisor.prescribe_image(args.input)
+        print("=== диагноз (картинка) ===")
+        for i, x in enumerate(r["reasons"], 1):
+            print(f"  {i}. {x}")
+        print("=== рецепт ===")
+        recipe = r["recipe"]
+        print(json.dumps(recipe, ensure_ascii=False, indent=2))
+        out = args.output or (os.path.splitext(args.input)[0] + "_recipe.json")
+        with open(out, "w", encoding="utf-8") as f:
+            json.dump(recipe, f, ensure_ascii=False, indent=2)
+        print("сохранено:", out)
+        return
     r = advisor.prescribe(args.input)
     print("=== диагноз ===")
     for i, x in enumerate(r["reasons"], 1):
