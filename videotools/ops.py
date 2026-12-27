@@ -46,6 +46,7 @@ COST = {
     "generate_image":   (3000, 240000),
     "audio_denoise":    (20,   90),
     "audio_declip":     (30,  140),
+    "audio_eq":         (15,   70),
     "audio_normalize":  (120,  600),
 }
 
@@ -361,6 +362,26 @@ def _audio_declip_shim(src, dst, on_log=None, progress=None,
                         cancel_check=cancel_check)
 
 
+_EQ_PRESETS = {
+    "voice":   [0, 0, -2, -3, -1, 2, 3, 2, 0],     # разборчивость речи
+    "podcast": [0, -1, -2, 0, 1, 2, 2, 1, 0],      # тёплый подкаст
+    "bass":    [6, 4, 2, 0, 0, -1, -2, -2, -3],    # качаем низ
+    "thin_fix":[4, 3, 1, 0, 0, 0, -1, -2, -3],     # тонкий звук -> тело
+}
+
+
+def _audio_eq_shim(src, dst, preset="voice", on_log=None, progress=None,
+                   cancel_check=None):
+    from .audio import process_audio
+    eq = _EQ_PRESETS.get(preset)
+    if eq is None:
+        raise RuntimeError("нет такого эквалайзер-пресета: " + preset)
+    out, c = process_audio(src, output_path=dst, eq=list(eq),
+                           progress_callback=progress,
+                           cancel_check=cancel_check)
+    return out, "audio_eq (%s)" % preset
+
+
 def _audio_dn_shim(src, dst, strength="medium", on_log=None, progress=None,
                    cancel_check=None):
     from .audio import audio_denoise_standalone
@@ -424,6 +445,9 @@ OPS = {
     "audio_declip": dict(title="Убрать треск клиппинга", fn=_audio_declip_shim,
                          needs="ffmpeg", domain="audio",
                          desc="adeclip: чинит порезанные на пиках записи"),
+    "audio_eq": dict(title="Эквалайзер-пресет", fn=_audio_eq_shim,
+                     needs="ffmpeg", domain="audio",
+                     desc="voice/podcast/bass/thin_fix - 9 полос под задачу"),
     "audio_denoise": dict(title="Убрать шум в звуке", fn=_audio_dn_shim,
                           needs="ffmpeg", domain="audio",
                           desc="afftdn light/medium/strong, видео не трогает"),

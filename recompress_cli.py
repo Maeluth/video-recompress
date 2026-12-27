@@ -272,6 +272,8 @@ def cmd_ops(args):
         kw = dict(target_i=args.lufs)
     elif name == "audio_denoise":
         kw = dict(strength=args.dn)
+    elif name == "audio_eq":
+        kw = dict(preset=args.eq)
     elif name == "image_levels":
         kw = dict(cutoff=args.cutoff)
     elif name == "image_binarize":
@@ -520,6 +522,7 @@ def main():
                                    "image_levels", "image_binarize",
                                    "image_crop_border", "audio_normalize",
                                    "audio_denoise", "audio_declip",
+                                   "audio_eq",
                                    "deband", "deflicker",
                                    "color_pop", "crop_black", "list"])
     op.add_argument("input", nargs="?")
@@ -548,6 +551,9 @@ def main():
                     help="generate_image: сила при референсе (0..1)")
     op.add_argument("--negative", default="", help="generate_image")
     op.add_argument("--lufs", type=float, default=-16.0, help="audio_normalize")
+    op.add_argument("--eq", default="voice",
+                    choices=["voice", "podcast", "bass", "thin_fix"],
+                    help="audio_eq пресет")
     op.add_argument("--dn", default="medium", choices=["light", "medium", "strong"],
                     help="audio_denoise сила")
     op.add_argument("--thresh", type=int, default=-1,
