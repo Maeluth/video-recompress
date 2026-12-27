@@ -100,6 +100,25 @@ gif/mp4 (VFR) -> PNG (passthrough!) -> анализ движения (numpy-по
 - mkstemp + ffmpeg без -y = пустой выход; -y + ошибка = мусорный файл
   (run_ffmpeg чистит выход при rc!=0; neural валидит is_valid_video)
 
+## Ловушки этапа C (домены image/audio/sd)
+- argparse: второй `--prompt` в одном парсере роняет ВЕСЬ CLI при старте
+  (conflict error) — перед добавлением флага искать коллизии: `op list` упал
+  именно так; тест реестра ловит
+- Real-ESRGAN: run_esrgan строит даунскейл x4->x{scale} по ШАБЛОНУ ИМЁН
+  файлов (0001.png...); одиночная img.png = всегда x4. Для x2: числовое имя
+  ИЛИ контроль размера постфактум (в imgops)
+- sd-cli: нет `-d/--directory` — только `-o путь`; проверять факелы по
+  `--help`, а не по README (README описывает older/master build)
+- ffmpeg пишет png в output с расширением .mp4 = «Could not open encoder
+  before EOF» — формат берётся из расширения: временные шаги по домену
+- tkinterdnd2: App строится ТОЛЬКО на TkinterDnD.Tk() (обычный tk.Tk падает
+  на drop_target_register) — смоук-тесты копируют точку входа
+- смоук-тест GUI не должен звать _set_mode(True) без `app._dev_warned=True`:
+  askokcancel в headless = вечное ожидание
+- два исполнителя рецептов (ops.run_recipe / recipes.run_recipe) разъехались
+  по формату шага (flat vs params-dict); теперь оба мёржат оба стиля —
+  новые шаги советника (with `params`) и каталога (flat) исполняются везде
+
 ## Идеи
 - Версия без GUI (CLI + конфиг) — есть: recompress_cli.py (neural ещё не подключён к CLI!)
 - Авто-выбор оптимальных настроек (анализ -> пресет) — основа есть (plan_routing)
