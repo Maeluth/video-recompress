@@ -283,8 +283,12 @@ def _vf_pass(src, dst, vf, label, on_log=None, progress=None,
     prog = progress or (lambda p, m="": None)
     ff = find_ffmpeg()
     prog(5, label)
+    # pix_fmt строго 420: фильтры (normalize/eq) умеют выводить gbrp,
+    # и libx264 без явного указания пишет High 4:4:4 — такой mp4
+    # аппаратный декодер Windows не открывает (0x80004005)
     base = [ff, "-hide_banner", "-loglevel", "error", "-y", "-i", src,
-            "-vf", vf, "-c:v", "libx264", "-preset", "medium", "-crf", str(crf)]
+            "-vf", vf, "-c:v", "libx264", "-preset", "medium", "-crf", str(crf),
+            "-pix_fmt", "yuv420p", "-profile:v", "high"]
     r = subprocess.run(base + ["-c:a", "copy", "-movflags", "+faststart", dst],
                        capture_output=True, text=True,
                        encoding="utf-8", errors="replace")
