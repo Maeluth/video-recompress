@@ -335,3 +335,126 @@ def prescribe(path, analysis=None, screen_fps=60):
 
     return {"settings": st, "reasons": reasons, "recipe": recipe,
             "signals": {**s, "flat": round(flat, 2), "sharp": round(sharp, 2)}}
+
+
+# ---------------------------------------------------------------------------
+# картинки: советник по одиночному изображению (тот же закон «метрики ->
+# правила -> редактируемый рецепт», «не навреди» для чистых источников)
+# ---------------------------------------------------------------------------
+
+def _img_arrays(path, work=512):
+    """(rgb_full, rgb_work, gray_work) — оригинал и уменьшенная рабочая копия."""
+    from PIL import Image
+    im = Image.open(path).convert("RGB")
+    w, h = im.size
+    scale = min(1.0, work / float(max(w, h)))
+    full = np.asarray(im).astype(np.int16)
+    if scale < 1.0:
+        iw, ih = max(1, int(w * scale)), max(1, int(h * scale))
+        imw = im.resize((iw, ih), Image.LANCZOS)
+    else:
+        imw = im
+    work_a = np.asarray(imw).astype(np.int16)
+    return full, work_a
+
+
+def image_metrics(path):
+    """{size, flat, sharp, noise} — дешёвые метры для одной картинки."""
+    full, a = _img_arrays(path)
+    h, w = a.shape[:2]
+    # плоскостность: доля пикселей в ТОП-64 квантованных цветов
+    q = (a >> 3).astype(np.int32)
+    lin = (q[:, :, 0] << 10) | (q[:, :, 1] << 5) | q[:, :, 2]
+    counts = np.sort(np.bincount(lin.ravel()))[::-1]
+    flat = float(np.clip(counts[:64].sum() / lin.size, 0.0, 1.0))
+    # резкость: Лапласиан на яркости (та же нормировка, что в sharpness)
+    g = a.mean(axis=2).astype(np.float32)
+    lap = (-4 * g[1:-1, 1:-1] + g[:-2, 1:-1] + g[2:, 1:-1]
+           + g[1:-1, :-2] + g[1:-1, 2:])
+    m = float(g.max() - g.min()) or 1.0
+    sharp = float(np.clip(np.var(lap) / (m * m) * 40.0, 0.0, 1.0))
+    # шум: разброс Лапласиана в «ровных» областях (где соседний контраст мал).
+    # На чистом флэте ~0; JPEG-шум и зерно поднимают его заметно.
+    gy, gx = np.abs(np.diff(g, axis=0)), np.abs(np.diff(g, axis=1))
+    lowdy, lowdx = gy[:, :-1], gx[:-1, :]
+    flatmask = (lowdy < 1.5) & (lowdx < 1.5)
+    lap2 = np.abs(lap)
+    mm = flatmask[:lap2.shape[0], :lap2.shape[1]]
+    sel = lap2[mm]
+    noise = float(np.median(sel) / m * 40.0) if sel.size > 200 else 0.0
+    return {"w": int(full.shape[1]), "h": int(full.shape[0]),
+            "flat": round(flat, 2), "sharp": round(sharp, 2),
+            "noise": round(noise, 3)}
+
+
+def prescribe_image(path):
+    """-> {"steps": [...для run_recipe...], "reasons": [...], "signals": {...}}"""
+    mt = image_metrics(path)
+    reasons, steps = [], []
+    w, h = mt["w"], mt["h"]
+    long_side = max(w, h)
+
+    try:
+        from . import ai_tools
+        have_esrgan = ai_tools.has_esrgan()
+        models = ai_tools.esrgan_available_models() if have_esrgan else []
+    except Exception:
+        have_esrgan, models = False, []
+
+    if long_side >= 1600 and mt["sharp"] > 0.6 and mt["noise"] < 0.05:
+        reasons.append(f"Картинка большая ({w}x{h}) и резкая — лучше не трогать: "
+                       "любая обработка была бы шагом назад. Рецепт пустой")
+        return {"steps": [], "reasons": reasons, "signals": mt}
+
+    if mt["flat"] > 0.62:
+        # рисованная графика
+        if long_side < 700 and have_esrgan:
+            anime = next((m for m in models if "anime" in m.lower()), None)
+            model = anime or "realesrgan-x4plus"
+            steps.append({"op": "image_enhance", "scale": 2, "model": model,
+                          "detail_keep": 60})
+            reasons.append(f"Маленькая рисованная картинка ({w}x{h}) — увеличим "
+                           f"в 2 раза моделью {model}, вернём 60% оригинала")
+            if not anime:
+                reasons.append("'Анимационная' модель не установлена — беру "
+                               "обычную и подмешиваю больше оригинала, чтобы "
+                               "не поплыли линии")
+        elif mt["sharp"] < 0.45:
+            steps.append({"op": "image_clean"})
+            reasons.append("Линии графики дрожат/размыты — выровняю фильтром "
+                           "без раздувания пикселей")
+        else:
+            reasons.append(f"Плоская графика {w}x{h} и линии ровные — трогать "
+                           "нечего (нейро-апскейл добавил бы мазку)")
+    else:
+        # фото/живая картинка
+        if mt["noise"] > 0.3 and have_esrgan:
+            steps.append({"op": "image_enhance", "scale": 1 if long_side >= 1200 else 2,
+                          "model": "realesrgan-x4plus", "detail_keep": 45})
+            reasons.append("В ровных областях видно шум/зерно — нейросеть "
+                           "почистит и вернёт детали; "
+                           + ("размер уже хороший, растить не буду"
+                              if long_side >= 1200 else "кадр мелковат — тянем x2"))
+        elif mt["sharp"] < 0.45 and have_esrgan:
+            steps.append({"op": "image_enhance", "scale": 2,
+                          "model": "realesrgan-x4plus",
+                          "detail_keep": 40 if long_side < 1000 else 55})
+            reasons.append(f"Картинка мыльная ({w}x{h}) — нейро-апскейл x2 "
+                           "вытянет детали, оригинал подмешаем для характера")
+        elif long_side < 600 and have_esrgan:
+            steps.append({"op": "image_enhance", "scale": 2,
+                          "model": "realesrgan-x4plus", "detail_keep": 50})
+            reasons.append(f"Картинка мелкая ({w}x{h}) — увеличим x2")
+        elif not steps:
+            reasons.append("Фото чистое и достаточно резкое — вмешательство "
+                           "не нужно; при желании можно x2-апскейл вручную")
+
+    if not have_esrgan and any(s["op"] == "image_enhance" for s in steps):
+        reasons.append("Движок Real-ESRGAN не установлен — установка во вкладке "
+                       "«Картинки» (или шаги станут доступны после неё)")
+
+    recipe = {"name": "auto", "source": os.path.basename(path), "steps": steps}
+    return {"steps": steps, "reasons": reasons, "recipe": recipe,
+            "signals": mt,
+            "note": "рецепт можно править: это список операций, не приговор"}
+
