@@ -276,34 +276,91 @@ class App:
     def _recipe_load(self):
         names = list_recipes()
         if not names:
-            messagebox.showinfo("Рецепты", "Нет сохранённых рецептов")
+            messagebox.showinfo("Рецепты", "Нет рецептов")
             return
-        # Создаём простое окно выбора
+
         dlg = tk.Toplevel(self.root)
-        dlg.title("Загрузить рецепт")
-        dlg.geometry("400x300")
+        dlg.title("Рецепты")
+        dlg.geometry("480x360")
         dlg.transient(self.root); dlg.grab_set()
-        ttk.Label(dlg, text="Выберите рецепт:", font=("Segoe UI", 10)).pack(padx=12, pady=(12, 6))
+        ttk.Label(dlg, text="Двойной клик — выполнить над файлом.",
+                  font=("Segoe UI", 9)).pack(padx=12, pady=(12, 4), anchor="w")
         lb = tk.Listbox(dlg, font=("Segoe UI", 10))
-        for n in names: lb.insert("end", n)
-        lb.pack(fill="both", expand=True, padx=12, pady=6)
+        for n in names:
+            lb.insert("end", n)
+        lb.pack(fill="both", expand=True, padx=12, pady=4)
+        desc = ttk.Label(dlg, text="", wraplength=440, justify="left",
+                         font=("Segoe UI", 9), foreground="#777")
+        desc.pack(fill="x", padx=12)
 
-        def _apply():
+        def _show(*_a):
             sel = lb.curselection()
-            if not sel: return
-            name = lb.get(sel[0])
-            dlg.destroy()
-            # Загружаем рецепт как пресет разработчика
-            recipe = __import__('videotools.recipes', fromlist=['load_recipe']).load_recipe(name)
-            if recipe and recipe.get("steps"):
-                step = recipe["steps"][0]
-                if step.get("op") == "compress":
-                    self._switch_tab(0)
-                    self.cp_preset.set(step.get("preset", "balanced"))
-                    self.status_var.set(f"Рецепт '{name}' загружен")
+            if not sel:
+                return
+            rec = __import__("videotools.recipes",
+                             fromlist=["load_recipe"]).load_recipe(lb.get(sel[0]))
+            desc.configure(text=(rec or {}).get("description", ""))
+        lb.bind("<<ListboxSelect>>", _show)
 
-        ttk.Button(dlg, text="Применить", command=_apply).pack(side="left", padx=12, pady=12)
-        ttk.Button(dlg, text="Отмена", command=dlg.destroy).pack(side="left", padx=6, pady=12)
+        def _run(name=None, path=None):
+            sel = lb.curselection()
+            if name is None:
+                if not sel:
+                    return
+                name = lb.get(sel[0])
+            if path is None:
+                path = filedialog.askopenfilename(
+                    title="Файл для рецепта '%s'" % name,
+                    filetypes=[("Все файлы", "*.*")])
+            if not path or not os.path.isfile(path):
+                return
+            dlg.destroy()
+
+            def target():
+                try:
+                    from videotools.recipes import run_recipe
+                    out, cancelled = run_recipe(
+                        path, name,
+                        output_path=os.path.splitext(path)[0] + "_recept" +
+                                    (".png" if os.path.splitext(path)[1].lower()
+                                     in (".png", ".jpg", ".jpeg", ".bmp", ".webp")
+                                     else ".mp4"),
+                        progress_callback=self._progress,
+                        cancel_check=self._check_cancel)
+                    if out and not cancelled:
+                        self.root.after(0, lambda: self._done(
+                            os.path.getsize(path), os.path.getsize(out), out))
+                    else:
+                        self.root.after(0, lambda: self._error("рецепт не выполнен"))
+                except Exception as e:
+                    self.root.after(0, lambda: self._error("рецепт: %s" % str(e)[:300]))
+            self._run_in_thread(target)
+
+        lb.bind("<Double-1>", lambda e: _run())
+        bf = ttk.Frame(dlg)
+        bf.pack(fill="x", padx=12, pady=12)
+        ttk.Button(bf, text="Выполнить над файлом...",
+                   command=lambda: _run()).pack(side="left")
+
+        def _as_preset():
+            sel = lb.curselection()
+            if not sel:
+                return
+            name = lb.get(sel[0])
+            rec = __import__("videotools.recipes",
+                             fromlist=["load_recipe"]).load_recipe(name)
+            if rec and rec.get("steps") and rec["steps"][0].get("op") == "compress":
+                dlg.destroy()
+                self._switch_tab(0)
+                self.cp_preset.set(rec["steps"][0].get("preset", "balanced"))
+                self.status_var.set("Рецепт '%s' -> пресет сжатия" % name)
+            else:
+                messagebox.showinfo("Рецепт",
+                                    "Этот рецепт — не про сжатие. Нажмите "
+                                    "«Выполнить над файлом»")
+        ttk.Button(bf, text="Как пресет сжатия",
+                   command=_as_preset).pack(side="left", padx=6)
+        ttk.Button(bf, text="Закрыть", command=dlg.destroy).pack(side="right")
         dlg.wait_window()
 
     def _recipe_manage(self):
