@@ -41,7 +41,8 @@ COST = {
     "image_levels":     (5,    40),
     "image_binarize":   (30,   250),
     "image_crop_border": (20,  150),
-    "generate_image":   (3000, 45000),
+    # цена генерации ~квадратична по пикселям: 384^2=37c, 512x768=1050c на Iris Xe
+    "generate_image":   (3000, 120000),
     "audio_denoise":    (20,   90),
     "audio_normalize":  (120,  600),
 }
