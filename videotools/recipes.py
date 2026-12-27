@@ -4,6 +4,63 @@ import json
 import os
 import sys
 
+# Встроенный каталог: готовые пресеты «на все случаи».
+# Шаги исполняются ops.run_recipe; домены video/image/audio (этап B).
+BUILTIN_RECIPES = {
+    "мем-луп 60fps": dict(
+        description="Гифка/мем в плавный луп под 60Гц: холды сжимаются, "
+                    "щелчки становятся взмахами, графика чистится",
+        steps=[
+            {"op": "interpolate", "target_fps": 60, "ease_span": 3,
+             "ease_strength": 0.75, "hold_min": 1},
+            {"op": "line_clean"},
+        ]),
+    "ai-черновик в publish": dict(
+        description="AI-генерация (кипение, рваные кадры) -> ремастер: "
+                    "анти-дрожание, плавность, аккуратный апскейл",
+        steps=[
+            {"op": "interpolate", "target_fps": 48, "ease_span": 3,
+             "ease_strength": 0.75, "antiflicker": True},
+            {"op": "upscale", "scale": 2, "model": "realesr-animevideov3",
+             "detail_keep": 55},
+        ]),
+    "старая плёнка": dict(
+        description="VHS/старое видео: шум -> стабильность -> чистота",
+        steps=[
+            {"op": "denoise"},
+            {"op": "interpolate", "target_fps": 50, "ease_span": 2},
+            {"op": "line_clean"},
+        ]),
+    "без риска": dict(
+        description="Бережная реставрация без изменения ритма: "
+                    "шум + чистка линий, частоту не трогаем",
+        steps=[
+            {"op": "denoise"},
+            {"op": "line_clean"},
+        ]),
+    "звук в норму": dict(
+        description="Громкость к стандарту -16 LUFS (видео/подкаст)",
+        steps=[{"op": "audio_normalize", "target_i": -16.0}]),
+    "звук погромче": dict(
+        description="Для телефона: цель -12 LUFS без клиппинга",
+        steps=[{"op": "audio_normalize", "target_i": -12.0}]),
+    "фото-продукт": dict(
+        description="Картинка: нейро-апскейл x2, оригинал сохранён 40%",
+        steps=[{"op": "image_enhance", "scale": 2, "detail_keep": 40}]),
+    "скрин аккурат": dict(
+        description="Скрин/графика: выровнять линии без роста пикселей",
+        steps=[{"op": "image_clean"}]),
+    "ген и довести": dict(
+        description="Промт -> картинка -> апскейл -> чистка "
+                    "(prompt заменить в первом шаге)",
+        steps=[
+            {"op": "generate_image", "prompt": "", "width": 512,
+             "height": 512, "steps": 18},
+            {"op": "image_enhance", "scale": 2, "detail_keep": 35},
+            {"op": "image_clean"},
+        ]),
+}
+
 
 def _recipes_path():
     exe_dir = os.path.dirname(sys.executable)
@@ -12,26 +69,31 @@ def _recipes_path():
 
 def list_recipes():
     path = _recipes_path()
+    names = list(BUILTIN_RECIPES.keys())
     if not os.path.isfile(path):
-        return []
+        return names
     try:
         with open(path, "r", encoding="utf-8") as f:
             data = json.load(f)
-        return list(data.keys())
+        for k in data.keys():
+            if k not in names:
+                names.append(k)
+        return names
     except Exception:
-        return []
+        return names
 
 
 def load_recipe(name):
     path = _recipes_path()
-    if not os.path.isfile(path):
-        return None
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        return data.get(name)
-    except Exception:
-        return None
+    if os.path.isfile(path):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if name in data:  # пользовательские перекрывают встроенные
+                return data[name]
+        except Exception:
+            pass
+    return BUILTIN_RECIPES.get(name)
 
 
 def save_recipe(name, steps, description=""):
@@ -108,7 +170,11 @@ def run_recipe(input_path, recipe_name, output_path=None,
             if i == total - 1 and output_path:
                 out_path = output_path
             else:
-                fd, fp = tempfile.mkstemp(suffix=".mp4")
+                # картинка-операции пишут .png — иначе ffmpeg не угадает формат
+                from . import ops as _ops
+                dom = _ops.DOMAINS.get(op, "video")
+                sfx = ".png" if dom == "image" else ".mp4"
+                fd, fp = tempfile.mkstemp(suffix=sfx)
                 os.close(fd)
                 temp_files.append(fp)
                 out_path = fp
@@ -146,8 +212,9 @@ def run_recipe(input_path, recipe_name, output_path=None,
                     return None, True
                 current = out_path
             elif op in ("denoise", "interpolate", "upscale", "line_clean",
-                        "lineclean"):
-                # нейро-операции из реестра ops (этап B, DESIGN.md)
+                        "lineclean", "image_enhance", "image_clean",
+                        "generate_image", "audio_normalize"):
+                # операции из реестра ops (этап B, DESIGN.md) — все домены
                 from . import ops as ops_mod
                 oid = "line_clean" if op == "lineclean" else op
                 entry = ops_mod.OPS.get(oid)
